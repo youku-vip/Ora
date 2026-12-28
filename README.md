@@ -122,7 +122,7 @@ The launcher uses all visible GPUs by default. Set `CUDA_VISIBLE_DEVICES=0,1,2,3
 
 Use **one task per JSONL line**. Its ordered `steps` form a single conversation, following [Ora's interaction model](https://ora-omni.github.io/) and the repository's [turn protocol](ora/inference/trtllm/turn_protocol.py). This JSONL schema is local to the trainer. Each new observation extends the previous context. At the bare assistant header the policy chooses its first token, which starts reasoning, an action block or task completion.
 
-A compact example uses text observations to illustrate a mid-task instruction change. [episodes.jsonl](examples/training/episodes.jsonl) includes camera and state inputs for both an interruption and a recovery. Those two synthetic traces reuse [one photo](docs/media/ora-bowl-demo.jpg) with invented states and codes. Use them only to check the pipeline.
+A compact example uses text observations to illustrate a mid-task instruction change. [episodes.jsonl](examples/training/episodes.jsonl) includes camera and state inputs for an interruption, a recovery and a grasp retry. These synthetic traces reuse [one photo](docs/media/ora-bowl-demo.jpg) with invented states and codes. Use them only to check the pipeline.
 
 ```jsonl
 {"episode_id":"switch","task":"Point to the blue bowl.","steps":[{"observation":"Blue on right, yellow on left.","reasoning":"The requested bowl is on the right."},{"observation":"Gripper centered.","actions":[55,21,95,1102,301]},{"observation":"Gripper moving right.","instruction":"Switch to yellow.","reasoning":"The new target is on the left.","answer":"Switching to yellow."},{"observation":"Gripper above the table.","actions":[314,912,270,11,4]},{"observation":"Gripper points at yellow.","done":true}]}
@@ -134,12 +134,14 @@ A compact example uses text observations to illustrate a mid-task instruction ch
 | `steps[].images` | Map camera names to paths relative to the JSONL file, in deployment order, e.g. `{"top":"top/001.jpg","wrist":"wrist/001.jpg"}`. |
 | `state_bins` | 20 integers in 0–255, after applying the checkpoint's state normalization and binning. |
 | `observation`, `instruction` | Current observation text and newly received user input. Supply at least one of images, state, observation or instruction per step. |
-| `reasoning` | Plain text at key decisions such as planning, subtask transitions, interruptions or recovery. Optional `answer` follows the reasoning. The template inserts the think markers. |
+| `reasoning` | Plain text at key decisions such as planning, gripper closure, subtask transitions, interruptions or recovery. Optional `answer` follows the reasoning. The template inserts the think markers. |
 | `actions` | Five local codes in 0–4095 for the current Ora codec. Normalize and encode the recorded action chunk with the matching checkpoint before training. Omit vocabulary offsets and delimiters. |
 | `done` | Set to `true` only on the final step of a completed task. |
 | `loss` | Optional, defaults to `true`. Set to `false` to keep a decision in history without training on it. |
 
 Use **exactly one** of `reasoning`, `actions` or `done: true` per step. After reasoning, append the next observation and then its decision. In the example the first action sees the original plan. The second sees both that action and the revised plan. The earlier decision never sees the later correction.
+
+**Gripper closure can prompt reasoning without a new instruction.** In `synthetic-gripper-close`, steps 2 and 5 command closure. At steps 3 and 6 the measured state and scene support different decisions. The first attempt missed the rim, so the policy plans a retry. The second shows contact, so it plans a lift. Steps 4 and 7 still show closed fingers but supervise actions. Align each reasoning turn with the observation available when it occurred. Do not infer a successful grasp from a close command or force reasoning on every closed frame.
 
 - **SFT** processes the whole episode as one causal sequence. It supervises each enabled decision once, including its first token. It masks observations, instructions, formatting headers and fixed action/completion delimiters.
 - **GRPO** samples candidates for each enabled step from the recorded history and current observation. Neither the current target nor future frames enter the prompt. This is offline training at individual decisions. It does not roll out the policy in a simulator.

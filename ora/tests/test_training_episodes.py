@@ -10,7 +10,7 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
 from ora.training.data import TEMPLATE, Encoder, Prompts, SupervisedCollator, read_rows
-from ora.training.episodes import Episode
+from ora.training.episodes import Episode, messages
 
 pytest.importorskip("trl")
 from ora.training.objectives import EpisodeWindow, decode_turn, default_reward, reward_adapter
@@ -185,12 +185,37 @@ def test_done_is_terminal():
         Episode.model_validate({"task": "a", "steps": [{"observation": "x", "done": True}] * 2})
 
 
+EXAMPLES = Path(__file__).resolve().parents[2] / "examples/training/episodes.jsonl"
+
+
 def test_bundled_episodes():
-    path = Path(__file__).resolve().parents[2] / "examples/training/episodes.jsonl"
-    rows = read_rows(path)
-    assert len(rows) == 2
+    rows = read_rows(EXAMPLES)
+    assert {"synthetic-interruption", "synthetic-recovery", "synthetic-gripper-close"} <= {
+        row["episode_id"] for row in rows
+    }
     for row in rows:
         assert row["steps"][-1]["done"]
         for step in row["steps"]:
             for image in step["images"].values():
-                assert (path.parent / image).is_file()
+                assert (EXAMPLES.parent / image).is_file()
+
+
+def test_gripper_closure_reasoning_is_observation_aligned():
+    row = next(row for row in read_rows(EXAMPLES) if row["episode_id"] == "synthetic-gripper-close")
+    steps = row["steps"]
+    turns, _ = messages(row, EXAMPLES.parent)
+    for i in (2, 5):
+        before, contact, hold = steps[i - 1 : i + 2]
+        assert before["actions"] and before["state_bins"][19] < contact["state_bins"][19]
+        assert not contact["instruction"] and contact["loss"]
+        assert hold["state_bins"][19] == contact["state_bins"][19] and hold["actions"]
+        prompt, frames = messages(row, EXAMPLES.parent, predict=i)
+        assert len(frames) == i + 1
+        assert prompt == turns[: 2 * i + 1]
+        assert prompt[-2]["is_action_turn"]
+        assert contact["observation"] in prompt[-1]["content"][-1]["text"]
+        assert contact["reasoning"] not in str(prompt)
+        assert turns[len(prompt)]["reasoning_content"] == contact["reasoning"]
+        prefix = {**row, "steps": steps[: i + 1]}
+        assert default_reward(prefix, {"reasoning": contact["reasoning"]}) == 1.0
+        assert default_reward(prefix, {"actions": hold["actions"]}) == 0.0
