@@ -1,6 +1,6 @@
 # Ora 多卡训练
 
-训练入口使用 Hugging Face 格式的 Ora-BF16 策略。支持单轮文本、单图或多图输入，目标为文本或一组已编码的机器人动作。暂不处理视频、原始关节轨迹和在线仿真环境。请勿传入 FP8、NVFP4 或 DFlash2 权重。
+使用 Hugging Face 格式的 Ora-BF16 策略。SFT 和 GRPO 共用一份按时间排列的任务轨迹。一个任务只写一行，任务开始时给出目标，后续逐步追加相机帧、机器人状态、新指令和模型决策。请勿传入 FP8、NVFP4 或 DFlash2 权重。
 
 ## 准备环境
 
@@ -15,32 +15,64 @@ export MODEL=/data/Ora-BF16
 export DATA=/data/train.jsonl
 ```
 
-保留下载目录中的处理器、分词器、动作配置、归一化统计和动作编解码器。每行 JSON 是一个样本。图片路径相对 JSONL 文件解析，按列表顺序放在指令之前。以下编码仅演示格式，实际训练请换成对应观测的标签。
+保留下载目录中的处理器、分词器、动作配置、归一化统计和动作编解码器。
+
+## 按任务准备训练数据
+
+以下 JSONL 是本仓库的训练接口，按 [Ora 官网](https://ora-omni.github.io/)展示的交互方式和[仓库推理协议](../ora/inference/trtllm/turn_protocol.py)组织。每行包含初始指令 `task` 和非空的 `steps` 数组，可用 `episode_id` 追踪样本。训练集和验证集按任务划分，避免同一条轨迹的不同前缀落入两个集合。
+
+下面省略图像和状态，展示用户临时更换目标时的标注。
 
 ```jsonl
-{"prompt":"方块是什么颜色？","images":["cam/001.jpg"],"answer":"红色"}
-{"prompt":"拿起红色方块","images":["cam/002.jpg","wrist/002.jpg"],"actions":[21,301,17,4080,993]}
+{"episode_id":"switch","task":"指向蓝碗。","steps":[{"observation":"蓝碗在右，黄碗在左。","reasoning":"目标蓝碗在右侧。"},{"observation":"夹爪居中。","actions":[55,21,95,1102,301]},{"observation":"夹爪正在向右移动。","instruction":"换成黄碗。","reasoning":"新目标在左侧，需要改变方向。","answer":"好的，改指黄碗。"},{"observation":"夹爪还在桌面上方。","actions":[314,912,270,11,4]},{"observation":"夹爪已经指向黄碗。","done":true}]}
 ```
 
-每行必须包含非空 prompt 和 answer、actions 两者之一。省略 images 可训练纯文本。使用与该策略配套的动作分词器和归一化统计预先得到局部码，当前 Ora 为 5 个 0 到 4095 的整数。程序核对 action_config.json 和词表并添加偏移。动作提示跳过思考块。监督损失只覆盖目标及结束符。分布式全量训练要求同一次运行中所有样本都带图，或者全部不带图，以保持视觉分支的参与情况一致。
+| 步骤 | 本步新增的输入 | 本步训练目标 |
+| --- | --- | --- |
+| 1 | 首帧观测和初始指令 | 用 `reasoning` 标出目标方位 |
+| 2 | 夹爪居中 | 根据第一步的判断输出动作块 |
+| 3 | 夹爪右移和用户的新指令 | 结合已执行动作重新判断方向，可附一句回复 |
+| 4 | 最新夹爪位置 | 结合前面三步的观测、推理、动作和改令输出新动作块 |
+| 5 | 夹爪已指向黄碗 | 输出任务结束标记 |
+
+### 观测与决策字段
+
+每步至少提供一种输入。真实机器人数据应将同一时刻的多路图像、状态和新指令对齐，动作标签对应这次观测之后要执行的动作。
+
+- `images` 按部署时的相机顺序写成对象，如 `{"top":"top/001.jpg","wrist":"wrist/001.jpg"}`。路径相对 JSONL 所在目录解析。
+- `state_bins` 包含 20 个 0 到 255 的整数。先用匹配的统计量归一化，再用策略配套的状态分词器离散化。加载器将每个值补齐到三位。
+- `observation` 只描述当前可见的信息。`task` 在首步插入一次，中途新增的指令写在当步的 `instruction`。不要提前写入后续指令或结果。
+
+每步只选一种决策。模型从助手消息头后的第一个 token 开始决定本步类型。
+
+- 在任务开始、子任务切换、用户干预或异常恢复等关键节点，用 `reasoning` 写简短判断。需要向用户回复时加 `answer`。模板自动添加 `<think>` 和 `</think>`。下一次观测到达后再标注下一步动作。
+- 普通执行步骤直接用 `actions`。用匹配的统计量和动作编解码器预处理动作块，当前模型要求 5 个 0 到 4095 的局部码。无需手动添加词表偏移和结束符。加载器不处理原始关节数组或视频。
+- 确认任务完成时在最后一步写 `"done": true`，对应 `<|robot_task_done|>`。未完成的轨迹可以不标结束。
+- 某步只作为历史时，保留其决策并加 `"loss": false`。它仍会影响后续决策。每条轨迹至少有一个参与训练的决策。
+
+**SFT** 将整条轨迹编码为一个因果序列。每个启用的助手决策只监督一次，包括决定类型的首 token、推理及回复和文本结束符，或动作码、任务结束标记。观测、用户指令、消息头、动作和任务结束后的固定分隔符不计算损失。
+
+**GRPO** 对每个启用的决策点分别构造前缀。以上例第 3 步为例，模型能看到前两步的完整历史和“换成黄碗”，看不到第 3 步的标注或之后的帧。第 4 步沿用示范中的第 3 步判断。候选动作不会改变下一帧，训练不会连接仿真器或控制实机。
+
+旧版单轮 [SFT](../examples/training/sft.jsonl)、[GRPO](../examples/training/grpo.jsonl) 和[动作](../examples/training/actions_synthetic.jsonl)文件仍可单独使用。不要与任务轨迹混在同一文件里。只有单轮 GRPO 需要分开训练文本与动作。
 
 ## 用仓库示例跑通两个阶段
 
-[SFT 样本](../examples/training/sft.jsonl)和 [GRPO 样本](../examples/training/grpo.jsonl)都引用仓库已有的[机械臂与碗的照片](media/ora-bowl-demo.jpg)。前者用答案计算监督损失，后者用答案给模型生成的候选打分。[模拟动作样本](../examples/training/actions_synthetic.jsonl)只用于核对数据格式，不能当作真实机器人示范。
-
-完成上面的环境准备后，在仓库根目录执行以下命令。两阶段各训练两步。每次合并适配器都使用该阶段实际加载的基座。
+[两条示例轨迹](../examples/training/episodes.jsonl)分别展示用户改令和动作未到位后的恢复。为方便检查流程，两条轨迹复用了[同一张照片](media/ora-bowl-demo.jpg)，状态和动作均为模拟值，不能作为真实机器人示范。以下命令将每张图像限制为 65,536 像素，两阶段各执行两次更新。每次合并适配器都使用该阶段实际加载的基座。
 
 ```bash
 bash scripts/train_ora.sh --config configs/training/sft_lora_a100_80g.json \
-    --model "$MODEL" --data examples/training/sft.jsonl --output outputs/sft-demo --max-steps 2
+    --model "$MODEL" --data examples/training/episodes.jsonl --image-max-pixels 65536 \
+    --output outputs/sft-demo --max-steps 2
 python -m ora.training merge --model "$MODEL" --adapter outputs/sft-demo/final --output outputs/sft-merged
 
 bash scripts/train_ora.sh --config configs/training/grpo_lora_a100_80g.json \
-    --model outputs/sft-merged --data examples/training/grpo.jsonl --output outputs/grpo-demo --max-steps 2
+    --model outputs/sft-merged --data examples/training/episodes.jsonl --image-max-pixels 65536 \
+    --output outputs/grpo-demo --max-steps 2
 python -m ora.training merge --model outputs/sft-merged --adapter outputs/grpo-demo/final --output outputs/grpo-merged
 ```
 
-检查 `outputs/grpo-merged` 中的模型、分词器和动作配置。切换到真实数据时，请更换输出目录，移除两步限制，并留出独立验证集。要接受多个正确答案，可在 GRPO 命令中添加 `--reward examples.training.rewards:exact_answer`，使用[示例奖励函数](../examples/training/rewards.py)读取 `aliases`。
+检查 `outputs/grpo-merged` 中的模型、分词器和动作配置。切换到真实数据时，请更换输出目录，移除两步限制，并留出独立验证集。
 
 ## 多张 A100 80GB
 
@@ -71,7 +103,8 @@ bash scripts/train_ora.sh --config configs/training/grpo_lora_a100_80g.json
 
 - `mode` 选 `sft` 或 `grpo`。两者都能用 `"use_lora": true` 开启 LoRA，设为 `false` 训练全部参数。命令行对应 `--use-lora` 和 `--no-lora`。开关只切换训练方式，文件中已有的学习率、累积步数和 KL 系数保持原值。建议直接选用匹配的配置。
 - 优先级为命令行、训练 JSON、内置默认值。JSON 的 `lora_config` 相对该文件所在目录解析，关闭 LoRA 时不加载。其余相对路径以启动目录为准。原来的位置参数命令仍可用。没有设置开关时，`sft` 默认全量，`grpo` 默认 LoRA，旧的 `lora` 等同于 `sft --use-lora`。
-- SFT 每次更新的样本数通常为卡数 × `batch_size` × `accum`。长度上限 `max_length` 包括图片占位符及目标。超长样本会报错。显存紧张时先减少每卡批量、图片分辨率或实际序列长度。
+- SFT 每次更新的样本数通常为卡数 × `batch_size` × `accum`。SFT 的 `max_length` 覆盖整条轨迹，GRPO 计算历史、当前观测及 `max_new_tokens` 预算，两者都包含展开后的图像 token。超长会报错，程序不会静默丢弃早期历史。
+- 长轨迹需按实测显存配置 `max_length`。可用 `image_max_pixels` 或 `--image-max-pixels` 调整单帧像素上限，最小为 65536，默认沿用处理器配置。短示例的上下文上限不适合直接套用到长任务。FSDP 要求所有 SFT 轨迹或所有 GRPO 训练前缀都含图，或者全部不含图。
 - LoRA 每卡保留一份基座。全量训练建议 4 至 8 卡。全量配置的 `cpu_offload` 为 `null` 时，2 至 3 卡自动卸载到主机，4 卡及以上默认关闭。可用 `--cpu-offload` 手动开启。全量加载阶段每个进程会先在主机上构造约 36 GB 的 FP32 参数，导出、参考模型和卸载还需额外空间。
 - 可调整 `epochs`、`lr`、`lr_scheduler_type`、`warmup_ratio`、`weight_decay`、`max_grad_norm`、`seed` 等参数。正数 `max_steps` 优先于轮数。运行 `python -m ora.training --help` 查看命令行选项。
 - 使用新输出目录。主进程在 `training_config.json` 记录传入的设置及实际开关。预设每 100 步保存一次，最多保留 2 个中间检查点，分别由 `save_every` 和 `save_total_limit` 控制。检查点不含优化器和随机状态。
@@ -109,26 +142,30 @@ JSON 还可设置 rank_pattern、alpha_pattern、exclude_modules 和 modules_to_
 
 ## GRPO
 
-请把文本和动作样本拆成两个 JSONL 文件，分别训练。每次运行使用一种输出词表。下面以动作任务为例，也可将基座换成原始 BF16 策略或合并后的目录。
+同一条轨迹可以交替出现推理和动作。以下命令从全量 SFT 导出目录开始训练，也可换成原始 BF16 策略或合并后的目录。
 
 ```bash
-bash scripts/train_ora.sh grpo outputs/sft_full/final /data/actions.jsonl outputs/grpo \
+bash scripts/train_ora.sh grpo outputs/sft_full/final /data/grpo.jsonl outputs/grpo \
     --lora-config configs/training/lora.json \
     --group-size 4 --max-new-tokens 64 --beta 0.04 --lr 5e-6 --accum 2
 ```
 
 TRL 负责组内采样、跨卡汇总奖励、优势标准化、裁剪和 KL 正则化。全量 GRPO 预设用 `beta=0` 节省参考模型显存。设为正值时 TRL 将额外加载冻结参考模型。LoRA 模式通过禁用适配器计算参考概率。可配置 `temperature`、裁剪参数 `epsilon` 和每批候选的复用次数 `num_iterations`。全局生成批量取（卡数 × `batch_size`）与 `group_size` 的最小公倍数，数据量至少覆盖一个生成批次。例如 8 卡、组大小 4 时，每批需要至少 2 条提示。--accum 控制梯度累积的微步数。
 
-策略和冻结参考模型使用相同的输出词表限制。文本生成受 --max-new-tokens 限制，动作生成固定为动作块长度。动作没有额外的 EOS，TRL 可能将其统计为达到长度上限，因此动作训练保留这些样本的损失。
+策略和参考模型在同一个前缀下使用相同的生成约束。首个 token 可选推理、动作或结束。采样到动作码后补齐动作块，采样到推理标记后生成文本。轨迹模式下 `max_new_tokens` 至少为 6，包含 5 个动作码和固定分隔符。为推理和回复留出足够长度。
 
-默认文本奖励采用忽略大小写的字符串相似度，动作奖励用逐位置命中比例。这两种奖励适合检查流程。动作编码命中可能很稀疏，不能衡量机器人执行成功率。若 reward_std 持续为零，组内没有相对偏好信号。初始 loss 接近零也可能有非零梯度，结合 grad_norm 判断。
+默认奖励先检查类型，选错类型得零分。推理使用忽略大小写的字符串相似度，有参考回复时取两者均值。动作按相同位置的码命中率打分。结束决策按是否正确结束打分。动作码奖励通常很稀疏，不能代表真实成功率。若 `reward_std` 持续为零，组内没有相对偏好信号。初始 `loss` 接近零时可结合 `grad_norm` 判断是否有梯度。
 
-通过 --reward my_rewards:score 加载可导入的 Python 函数，每个进程独立调用。输入为原始行字典和预测文本或局部动作码列表，返回有限数值，越大越好。例如在根目录 my_rewards.py 中为纯文本短答案编写评分函数。
+通过 `--reward my_rewards:score` 加载可导入的函数，返回有限数值，越大越好。轨迹模式下 `row["step_index"]` 从 0 开始，`row["steps"]` 只包含截至当前步骤的记录，最后一项含当前参考决策。预测为含 `reasoning` 和 `answer`、含 `actions` 或含 `done` 的字典，未闭合的推理返回空字典。以下示例在默认奖励上增加少量类型判断分，便于检查模型是否能选择合适的决策类型。
 
 ```python
+from ora.training.objectives import default_reward
+
+
 def score(row, prediction):
-    accepted = [row["answer"], *row.get("aliases", [])]
-    return float(prediction.strip().casefold() in {s.strip().casefold() for s in accepted})
+    target = row["steps"][-1]
+    kind = "done" if target.get("done") else "actions" if "actions" in target else "reasoning"
+    return 0.1 * float(kind in prediction) + 0.9 * default_reward(row, prediction)
 ```
 
-使用自定义奖励时仍按上述数据格式提供目标。机器人任务建议用离线解码后的轨迹误差或仿真结果评分。训练和评估均不会自动控制实机。
+正式训练可改用解码后的动作误差或独立评估器。旧版单轮文本任务可用 [exact_answer](../examples/training/rewards.py) 读取 `aliases`，该函数不适用于轨迹数据。

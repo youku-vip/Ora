@@ -96,7 +96,7 @@ The [real-robot playground guide](docs/launch-real-playground.md) walks through 
 
 ## Training
 
-Use **SFT** to teach Ora from labeled responses, then **GRPO** to score multiple responses to each prompt. GRPO can also start directly from the original BF16 policy. The walkthrough below runs both stages with LoRA on one multi-GPU host. See the [中文训练指南](docs/training.md) for memory settings and more examples.
+Use **SFT** to learn from complete demonstrations, then **GRPO** to compare alternative decisions at recorded steps. GRPO can also start directly from the original BF16 policy. The walkthrough below runs both stages with LoRA on one multi-GPU host. See the [中文训练指南](docs/training.md) for memory settings and more examples.
 
 | TRL trainer | Full training with FSDP2 | LoRA with DDP |
 | --- | --- | --- |
@@ -120,34 +120,31 @@ The launcher uses all visible GPUs by default. Set `CUDA_VISIBLE_DEVICES=0,1,2,3
 
 ### 2. Prepare SFT and GRPO data
 
-Both trainers read UTF-8 JSONL, one object per line. Each row needs a prompt and **exactly one** target. Image paths are resolved relative to the JSONL file. The examples below assume the file lives in [examples/training](examples/training).
+Use **one task per JSONL line**. Its ordered `steps` form a single conversation, following [Ora's interaction model](https://ora-omni.github.io/) and the repository's [turn protocol](ora/inference/trtllm/turn_protocol.py). This JSONL schema is local to the trainer. Each new observation extends the previous context. At the bare assistant header the policy chooses its first token, which starts reasoning, an action block or task completion.
 
-| Field | Format | Meaning |
-| --- | --- | --- |
-| `prompt` | Nonempty string | Single user instruction or question. The trainer applies Ora's chat template. |
-| `images` | Optional list of paths | Camera images in prompt order. Omit for text-only rows. |
-| `answer` | Nonempty string | Text target for SFT or reference answer for GRPO. |
-| `actions` | List of integers | Local action codes for one action block. The current policy expects five codes in 0–4095. |
-
-**SFT example** from [sft.jsonl](examples/training/sft.jsonl). Only the response and end token contribute to the supervised loss. The prompt and image tokens are masked.
+A compact example uses text observations to illustrate a mid-task instruction change. [episodes.jsonl](examples/training/episodes.jsonl) includes camera and state inputs for both an interruption and a recovery. Those two synthetic traces reuse [one photo](docs/media/ora-bowl-demo.jpg) with invented states and codes. Use them only to check the pipeline.
 
 ```jsonl
-{"prompt":"How many bowls are on the table? Give just the number.","images":["../../docs/media/ora-bowl-demo.jpg"],"answer":"4"}
+{"episode_id":"switch","task":"Point to the blue bowl.","steps":[{"observation":"Blue on right, yellow on left.","reasoning":"The requested bowl is on the right."},{"observation":"Gripper centered.","actions":[55,21,95,1102,301]},{"observation":"Gripper moving right.","instruction":"Switch to yellow.","reasoning":"The new target is on the left.","answer":"Switching to yellow."},{"observation":"Gripper above the table.","actions":[314,912,270,11,4]},{"observation":"Gripper points at yellow.","done":true}]}
 ```
 
-**GRPO example** from [grpo.jsonl](examples/training/grpo.jsonl). The trainer samples candidates from the prompt and scores them against the reference. Extra fields such as `aliases` are available to custom rewards. The built-in reward only uses the target.
+| Field | How to record it |
+| --- | --- |
+| `task`, `episode_id` | Required initial instruction, inserted once. The identifier is optional. |
+| `steps[].images` | Map camera names to paths relative to the JSONL file, in deployment order, e.g. `{"top":"top/001.jpg","wrist":"wrist/001.jpg"}`. |
+| `state_bins` | 20 integers in 0–255, after applying the checkpoint's state normalization and binning. |
+| `observation`, `instruction` | Current observation text and newly received user input. Supply at least one of images, state, observation or instruction per step. |
+| `reasoning` | Plain text at key decisions such as planning, subtask transitions, interruptions or recovery. Optional `answer` follows the reasoning. The template inserts the think markers. |
+| `actions` | Five local codes in 0–4095 for the current Ora codec. Normalize and encode the recorded action chunk with the matching checkpoint before training. Omit vocabulary offsets and delimiters. |
+| `done` | Set to `true` only on the final step of a completed task. |
+| `loss` | Optional, defaults to `true`. Set to `false` to keep a decision in history without training on it. |
 
-```jsonl
-{"prompt":"What color is the front right bowl? Give one color.","images":["../../docs/media/ora-bowl-demo.jpg"],"answer":"blue","aliases":["light blue"]}
-```
+Use **exactly one** of `reasoning`, `actions` or `done: true` per step. After reasoning, append the next observation and then its decision. In the example the first action sees the original plan. The second sees both that action and the revised plan. The earlier decision never sees the later correction.
 
-**Action example** for either trainer from [actions_synthetic.jsonl](examples/training/actions_synthetic.jsonl). The numbers below are synthetic and only demonstrate the format. For training, normalize recorded trajectories with the matching policy statistics and encode them with its action tokenizer. Supply local codes without a vocabulary offset or end token. The loader does not encode raw joint arrays or video.
-
-```jsonl
-{"prompt":"Reach for the blue bowl.","images":["../../docs/media/ora-bowl-demo.jpg"],"actions":[21,301,17,4080,993]}
-```
-
-Keep text and action targets in separate GRPO runs. For distributed full training, either include images in every row or omit them throughout. The [bundled photo](docs/media/ora-bowl-demo.jpg) and small example files are for checking the pipeline. Use separate training and held-out data to measure quality.
+- **SFT** processes the whole episode as one causal sequence. It supervises each enabled decision once, including its first token. It masks observations, instructions, formatting headers and fixed action/completion delimiters.
+- **GRPO** samples candidates for each enabled step from the recorded history and current observation. Neither the current target nor future frames enter the prompt. This is offline training at individual decisions. It does not roll out the policy in a simulator.
+- Split train and validation data by episode. `max_length` covers all image tokens and history plus the SFT targets or GRPO generation budget. Oversized inputs raise an error. Adjust `image_max_pixels` and the context limit to fit available memory. The walkthrough caps each image at 65,536 pixels. For FSDP, keep vision use consistent across SFT sequences or GRPO prefixes.
+- The legacy single-turn files [sft.jsonl](examples/training/sft.jsonl), [grpo.jsonl](examples/training/grpo.jsonl) and [actions_synthetic.jsonl](examples/training/actions_synthetic.jsonl) still work separately. Do not mix them with episodes. Only legacy GRPO requires separate text and action runs.
 
 ### 3. Run SFT and merge its adapter
 
@@ -155,7 +152,7 @@ This two-step check uses a fresh output directory. The presets use a warmup, so 
 
 ```bash
 bash scripts/train_ora.sh --config configs/training/sft_lora_a100_80g.json \
-    --model "$MODEL" --data examples/training/sft.jsonl \
+    --model "$MODEL" --data examples/training/episodes.jsonl --image-max-pixels 65536 \
     --output outputs/sft-demo --max-steps 2
 
 python -m ora.training merge --model "$MODEL" \
@@ -171,22 +168,24 @@ Merge runs in a single CPU process. Always merge an adapter into the exact base 
 
 ```bash
 bash scripts/train_ora.sh --config configs/training/grpo_lora_a100_80g.json \
-    --model "$POLICY" --data examples/training/grpo.jsonl \
+    --model "$POLICY" --data examples/training/episodes.jsonl --image-max-pixels 65536 \
     --output outputs/grpo-demo --group-size 4 --max-steps 2
 
 python -m ora.training merge --model "$POLICY" \
     --adapter outputs/grpo-demo/final --output outputs/grpo-merged
 ```
 
-The default text reward measures case-insensitive string similarity. The action reward is the fraction of matching code positions. This can be sparse and does not measure task success. For an alias-aware text reward, add `--reward examples.training.rewards:exact_answer` to the GRPO command. The [example function](examples/training/rewards.py) receives the original row and a prediction. Custom rewards must return a finite number, with higher values indicating better outcomes. A reference target is still required.
+The default reward checks the decision type, then scores reasoning and any annotated answer by case-insensitive string similarity, actions by matching code positions, and task completion by exact match. A wrong decision type scores zero. These checks can give sparse rewards and do not measure execution success.
 
-- `group_size` sets candidates per prompt. With eight GPUs, `batch_size=1` and `group_size=4`, each generation batch needs at least two prompts. Text generation uses `max_new_tokens`. Actions always use the codec's fixed block length.
+Use `--reward my_rewards:score` for a custom finite score. For episodes, `score(row, prediction)` receives history through the labeled current step (`row["steps"][-1]`), a zero-based `row["step_index"]` and a predicted decision dictionary. See the [reward example](docs/training.md#grpo). The [alias-aware reward](examples/training/rewards.py) is for legacy text rows only.
+
+- `group_size` sets candidates per decision. With eight GPUs, `batch_size=1` and `group_size=4`, each generation batch needs at least two decision points. Allow at least six tokens in `max_new_tokens` for five codes and a delimiter, and more for reasoning.
 - The full GRPO preset sets `beta=0` to save memory. A positive value enables the KL penalty and loads a separate frozen reference for full training. LoRA uses the base policy with adapters disabled.
 - Check `reward`, `reward_std`, `grad_norm` and `kl` when enabled. If every candidate in a group gets the same score, that group supplies no preference signal. Check the reward function and sampled answers before scaling up.
 
 ### 5. Check outputs and start a larger run
 
-Each run writes `training_config.json` and a `final/` directory. Full training exports a standalone policy with `model.safetensors` and Ora's auxiliary files. LoRA exports `adapter_model.safetensors` and `adapter_config.json`. After the walkthrough, the standalone policy is in `outputs/grpo-merged`. Evaluate it on held-out prompts or in simulation before considering hardware deployment.
+Each run writes `training_config.json` and a `final/` directory. Full training exports a standalone policy with `model.safetensors` and Ora's auxiliary files. LoRA exports `adapter_model.safetensors` and `adapter_config.json`. After the walkthrough, the standalone policy is in `outputs/grpo-merged`. Evaluate it on held-out episodes or in simulation before considering hardware deployment.
 
 Use a new output directory for each run. Intermediate checkpoints omit optimizer and RNG state. To continue from trained weights, pass the full or merged policy directory as `--model` for a new run.
 

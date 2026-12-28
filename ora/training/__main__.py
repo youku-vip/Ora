@@ -11,7 +11,7 @@ from trl import GRPOConfig, SFTConfig, SFTTrainer
 from .config import TrainingConfig, parse_args
 from .data import TEMPLATE, Encoder, Prompts, SupervisedCollator, read_rows
 from .model import export_policy, load_policy, lora_config, merge
-from .objectives import OraGRPOTrainer, PolicyWindow, default_reward, reward_adapter
+from .objectives import EpisodeWindow, OraGRPOTrainer, PolicyWindow, default_reward, reward_adapter
 
 
 def training_options(a: TrainingConfig, world: int):
@@ -58,19 +58,35 @@ def training_options(a: TrainingConfig, world: int):
     return common
 
 
+def vision_usage(rows, mode):
+    """FSDP ranks must use the same branches for each training example."""
+    for row in rows:
+        has_image = False
+        for step in row.get("steps", [row]):
+            has_image |= bool(step.get("images"))
+            if mode == "grpo" and step.get("loss", True):
+                yield has_image
+        if mode == "sft":
+            yield has_image
+
+
 def make_trainer(a: TrainingConfig, world: int):
     common = training_options(a, world)
     full = not a.use_lora
     rows = read_rows(a.data)
-    if common.get("fsdp") and len({bool(row.get("images")) for row in rows}) > 1:
+    if common.get("fsdp") and len(set(vision_usage(rows, a.mode))) > 1:
         raise ValueError("For FSDP use an all-image or all-text dataset per run")
     processor = AutoProcessor.from_pretrained(a.model)
+    if a.image_max_pixels is not None:
+        processor.image_processor.size.longest_edge = a.image_max_pixels
     processor.chat_template = TEMPLATE
     processor.tokenizer.chat_template = TEMPLATE
     encoder = Encoder(processor, a.model, a.data.parent)
     peft = None if full else lora_config(a)
     if a.mode == "grpo":
         dataset = Prompts(rows, encoder)
+        if dataset.episodes and a.max_new_tokens < encoder.slots + 1:
+            raise ValueError("Allow enough tokens for an action block and its delimiter")
         processor.tokenizer.padding_side = "left"
         reward = default_reward
         if a.reward:
@@ -79,14 +95,16 @@ def make_trainer(a: TrainingConfig, world: int):
         # Smallest number of local samples making a complete global group.
         global_batch = a.batch_size * world
         steps = a.group_size // gcd(a.group_size, global_batch)
-        if len(rows) < global_batch * steps // a.group_size:
+        if len(dataset) < global_batch * steps // a.group_size:
             raise ValueError("Provide at least one global generation batch of distinct prompts")
         config = GRPOConfig(
             **common,
             num_generations=a.group_size,
             steps_per_generation=steps,
             max_completion_length=encoder.slots if dataset.action else a.max_new_tokens,
-            chat_template_kwargs=dict(enable_thinking=False, is_action_generation=dataset.action),
+            chat_template_kwargs=dict(
+                enable_thinking=dataset.episodes, is_action_generation=dataset.action or dataset.episodes
+            ),
             beta=a.beta,
             loss_type="grpo",
             temperature=a.temperature,
@@ -107,8 +125,14 @@ def make_trainer(a: TrainingConfig, world: int):
     model = load_policy(a.model, dtype)
     kwargs = dict(model=model, args=config, processing_class=processor, peft_config=peft)
     if a.mode == "grpo":
-        trainer = OraGRPOTrainer(**kwargs, train_dataset=dataset, reward_funcs=reward_adapter(encoder, rows, reward))
+        trainer = OraGRPOTrainer(**kwargs, train_dataset=dataset, reward_funcs=reward_adapter(encoder, dataset, reward))
         trainer.ora_max_length = a.max_length
+        if dataset.episodes:
+            trainer.episode_window = EpisodeWindow(encoder)
+            model.register_forward_hook(trainer.episode_window, with_kwargs=True)
+            if trainer.ref_model is not None:
+                trainer.ref_model.register_forward_hook(trainer.episode_window, with_kwargs=True)
+            return trainer
         window = PolicyWindow(encoder, dataset.action)
         trainer.model.get_output_embeddings().register_forward_hook(window)
         if trainer.ref_model is not None:

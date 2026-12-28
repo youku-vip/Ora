@@ -8,6 +8,8 @@ from PIL import Image
 
 from ora.models.qwen3_vl_action.action_content import tokenizer_action_vocab_layout
 
+from .episodes import Episode, episode_batch, messages, validate_codes
+
 TEMPLATE = (Path(__file__).parents[1] / "models/qwen3_5/chat_templates/qwen3_5.jinja").read_text()
 
 
@@ -18,6 +20,12 @@ def read_rows(path):
             if not line.strip():
                 continue
             row = json.loads(line)
+            if "steps" in row:
+                try:
+                    rows.append(Episode.model_validate(row).model_dump(exclude_none=True))
+                except ValueError as exc:
+                    raise ValueError(f"{path}:{n}: {exc}") from exc
+                continue
             answer = row.get("answer")
             actions = row.get("actions")
             if not isinstance(row.get("prompt"), str) or not row["prompt"].strip():
@@ -31,6 +39,8 @@ def read_rows(path):
             rows.append(row)
     if not rows:
         raise ValueError("Empty training set")
+    if len({"steps" in row for row in rows}) > 1:
+        raise ValueError("Use separate files for episodes and legacy single-turn rows")
     return rows
 
 
@@ -106,6 +116,8 @@ class SupervisedCollator:
         self.max_length = max_length
 
     def _example(self, row):
+        if "steps" in row:
+            return episode_batch(row, self.encoder, self.max_length)
         prompt, target = self.encoder.encode(row, "cpu")
         batch = append_tokens(prompt, target)
         if batch["input_ids"].size(1) > self.max_length:
@@ -142,6 +154,14 @@ class Prompts(torch.utils.data.Dataset):
     def __init__(self, rows, encoder):
         self.rows = rows
         self.encoder = encoder
+        self.episodes = "steps" in rows[0]
+        self.targets = []
+        if self.episodes:
+            self.action = False
+            for i, row in enumerate(rows):
+                validate_codes(row, encoder)
+                self.targets.extend((i, j) for j, step in enumerate(row["steps"]) if step.get("loss", True))
+            return
         self.action = rows[0].get("actions") is not None
         for row in rows:
             if (row.get("actions") is not None) != self.action:
@@ -150,9 +170,20 @@ class Prompts(torch.utils.data.Dataset):
                 encoder.validate_actions(row["actions"])
 
     def __len__(self):
-        return len(self.rows)
+        return len(self.targets) if self.episodes else len(self.rows)
+
+    def reward_row(self, index):
+        if not self.episodes:
+            return self.rows[index]
+        i, j = self.targets[index]
+        row = self.rows[i]
+        return {**row, "steps": row["steps"][: j + 1], "step_index": j}
 
     def __getitem__(self, index):
+        if self.episodes:
+            i, j = self.targets[index]
+            turns, images = messages(self.rows[i], self.encoder.root, predict=j)
+            return {"prompt": turns, "images": images, "row_index": index}
         row = self.rows[index]
         return {
             "prompt": [{"role": "user", "content": row["prompt"]}],

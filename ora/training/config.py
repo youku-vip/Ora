@@ -31,6 +31,7 @@ class TrainingConfig(BaseModel):
     batch_size: PositiveInt = 1
     accum: PositiveInt = 4
     max_length: PositiveInt = 2048
+    image_max_pixels: int | None = Field(default=None, ge=65536)
     max_steps: PositiveInt | None = None
     lr_scheduler_type: Literal["constant", "constant_with_warmup", "linear", "cosine"] = "constant"
     warmup_ratio: float = Field(default=0, ge=0, lt=1)
@@ -63,6 +64,7 @@ def parse_args(argv=None):
         "batch-size",
         "accum",
         "max-length",
+        "image-max-pixels",
         "max-steps",
         "save-every",
         "save-total-limit",

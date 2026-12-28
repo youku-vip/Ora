@@ -161,7 +161,8 @@ def test_legacy_modes():
 
 
 def test_supervised_batch_preserves_patch_order():
-    def encode(i, device):
+    def encode(row, device):
+        i = row["length"]
         prompt = {
             "input_ids": torch.ones(1, i, dtype=torch.long),
             "attention_mask": torch.ones(1, i),
@@ -172,7 +173,7 @@ def test_supervised_batch_preserves_patch_order():
         return prompt, torch.tensor([[8, 9]])
 
     encoder = SimpleNamespace(encode=encode, tokenizer=SimpleNamespace(pad_token_id=7))
-    batch = SupervisedCollator(encoder, 5)([1, 3])
+    batch = SupervisedCollator(encoder, 5)([{"length": 1}, {"length": 3}])
     assert batch["input_ids"].tolist() == [[1, 8, 9, 7, 7], [1, 1, 1, 8, 9]]
     assert batch["labels"].tolist() == [[-100, 8, 9, -100, -100], [-100, -100, -100, 8, 9]]
     assert batch["attention_mask"][0].tolist() == [1, 1, 1, 0, 0]

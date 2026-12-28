@@ -1,0 +1,196 @@
+"""Offline checks for temporal alignment, loss boundaries and mixed turn routing."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
+
+from ora.training.data import TEMPLATE, Encoder, Prompts, SupervisedCollator, read_rows
+from ora.training.episodes import Episode
+
+pytest.importorskip("trl")
+from ora.training.objectives import EpisodeWindow, decode_turn, default_reward, reward_adapter
+
+pytestmark = pytest.mark.cpu
+
+
+@pytest.fixture()
+def encoder(tmp_path):
+    vocab = [
+        "UNK",
+        "user",
+        "assistant",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<think>",
+        "</think>",
+        "<|image_pad|>",
+        "<|video_pad|>",
+        "start",
+        "change",
+        "observed",
+        "later",
+        "new",
+        "<|action_0|>",
+        "<|action_1|>",
+        "<|robot_task_done|>",
+    ]
+    raw = Tokenizer(models.WordLevel(dict(zip(vocab, range(len(vocab)), strict=True)), unk_token="UNK"))
+    raw.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tok = PreTrainedTokenizerFast(tokenizer_object=raw, eos_token="<|im_end|>")
+    tok.add_tokens([word for word in vocab if word.startswith("<")])
+
+    class Processor:
+        tokenizer = tok
+        chat_template = TEMPLATE
+
+        def __call__(self, text, **kwargs):
+            return tok(text, return_tensors="pt")
+
+    (tmp_path / "config.json").write_text(json.dumps({"ora_action_config": {"path": "side.json"}}))
+    (tmp_path / "side.json").write_text(
+        json.dumps(
+            {
+                "token_layout": {
+                    "action_token_count": 2,
+                    "action_token_offset": 14,
+                    "control_tokens": ["<|robot_task_done|>"],
+                },
+                "action_tokenizer": {"expected_n_tokens": 5},
+            }
+        )
+    )
+    return Encoder(Processor(), tmp_path, tmp_path)
+
+
+@pytest.fixture()
+def episode():
+    return Episode.model_validate(
+        {
+            "task": "start",
+            "steps": [
+                {"observation": "observed", "reasoning": "start"},
+                {"state_bins": [1] * 20, "actions": [0, 1, 0, 1, 0], "loss": False},
+                {"observation": "observed", "actions": [1, 1, 0, 1, 1]},
+                {"instruction": "change", "reasoning": "new", "answer": "later"},
+                {"observation": "later", "done": True},
+            ],
+        }
+    ).model_dump(exclude_none=True)
+
+
+def test_sft_and_grpo_use_identical_causal_prefixes(episode, encoder):
+    batch = SupervisedCollator(encoder, 1024)([episode])
+    ids = batch["input_ids"][0]
+    labels = batch["labels"][0]
+    ds = Prompts([episode], encoder)
+    assert len(ds) == 4
+    tok = encoder.tokenizer
+    assert tok.convert_ids_to_tokens(labels[labels != -100].tolist()) == [
+        "<think>",
+        "start",
+        "</think>",
+        "<|im_end|>",
+        "<|action_1|>",
+        "<|action_1|>",
+        "<|action_0|>",
+        "<|action_1|>",
+        "<|action_1|>",
+        "<think>",
+        "new",
+        "</think>",
+        "later",
+        "<|im_end|>",
+        "<|robot_task_done|>",
+    ]
+    for i in range(len(ds)):
+        prompt = ds[i]["prompt"]
+        rendered = tok.apply_chat_template(
+            prompt,
+            chat_template=TEMPLATE,
+            tokenize=False,
+            add_generation_prompt=True,
+            is_action_generation=True,
+            enable_thinking=True,
+        )
+        prefix = tok.encode(rendered)
+        assert ids[: len(prefix)].tolist() == prefix
+        assert labels[len(prefix)] != -100
+        assert rendered.count("<think>") == sum("reasoning_content" in turn for turn in prompt)
+        assert prompt[-1]["role"] == "user"
+    assert "State: 001" in ds[1]["prompt"][2]["content"][0]["text"]
+    assert ds[1]["prompt"][3]["content"].startswith("<|action_0|>")
+    assert "change" not in str(ds[1])
+    assert "later" not in str(ds.reward_row(1))
+    assert ds[2]["prompt"][-1]["content"][-1]["text"] == "change"
+    with pytest.raises(ValueError, match="max-length"):
+        SupervisedCollator(encoder, 10)([episode])
+
+
+def test_only_open_images_through_current_step(episode, encoder):
+    episode["steps"][-1]["images"] = {"top": "missing.jpg"}
+    ds = Prompts([episode], encoder)
+    assert ds[2]["images"] == []
+    with pytest.raises(FileNotFoundError):
+        ds[3]
+
+
+def test_turn_routing_matches_sampling_and_scoring(encoder):
+    window = EpisodeWindow(encoder)
+    # Each row gets exactly the same choice before the first token.
+    ids = torch.tensor([[2, 5, 9, 6, 4, 4, 4], [2, 14, 15, 14, 15, 14, 4], [2, 16, 4, 4, 4, 4, 4]])
+    scored = SimpleNamespace(logits=torch.zeros(3, 7, 17))
+    window(None, (), dict(input_ids=ids, logits_to_keep=7), scored)
+    assert (scored.logits[:, 0] == 0).nonzero()[:, 1].tolist() == [5, 14, 15, 16] * 3
+    assert (scored.logits[1, 1:5] == 0).nonzero()[:, 1].tolist() == [14, 15] * 4
+    assert (scored.logits[2, 1] == 0).nonzero().flatten().tolist() == [4]
+    assert (scored.logits[1, 5] == 0).nonzero().flatten().tolist() == [4]
+    assert scored.logits[0, 1, 14] < -100
+    window.step = 0
+    for j in range(6):
+        out = SimpleNamespace(logits=torch.zeros(3, 1, 17))
+        window(None, (), dict(input_ids=ids[:, j : j + 1]), out)
+        torch.testing.assert_close(scored.logits[:, j], out.logits[:, 0])
+
+
+def test_episode_rewards_are_decision_specific(episode, encoder):
+    ds = Prompts([episode], encoder)
+    reward = reward_adapter(encoder, ds, default_reward)
+    assert reward([[5, 9, 6, 4], [15, 15, 14, 15, 15, 4], [16, 4]], [0, 1, 3]) == [1.0, 1.0, 1.0]
+    assert reward([[16, 4], [5, 9, 6, 4], [14] * 5 + [4]], [0, 1, 3]) == [0.0, 0.0, 0.0]
+    assert decode_turn(encoder, [5, 9]) == {}
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        {"actions": [1], "reasoning": "two outputs"},
+        {"done": True, "loss": False},
+        {"state_bins": [256] * 20, "reasoning": "invalid"},
+        {"reasoning": "<think>injected"},
+        {"answer": "missing reasoning"},
+    ],
+)
+def test_invalid_steps(step):
+    with pytest.raises(ValueError):
+        Episode.model_validate({"task": "a", "steps": [{"observation": "x", **step}]})
+
+
+def test_done_is_terminal():
+    with pytest.raises(ValueError, match="last step"):
+        Episode.model_validate({"task": "a", "steps": [{"observation": "x", "done": True}] * 2})
+
+
+def test_bundled_episodes():
+    path = Path(__file__).resolve().parents[2] / "examples/training/episodes.jsonl"
+    rows = read_rows(path)
+    assert len(rows) == 2
+    for row in rows:
+        assert row["steps"][-1]["done"]
+        for step in row["steps"]:
+            for image in step["images"].values():
+                assert (path.parent / image).is_file()

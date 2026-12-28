@@ -1,0 +1,133 @@
+"""Ordered Ora demonstrations. One observation and one policy decision per step."""
+
+from pathlib import Path
+
+import torch
+from PIL import Image
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from ora.models.qwen3_vl_action.action_content import ROBOT_TASK_DONE_TOKEN, action_token_str
+
+
+class Step(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
+
+    images: dict[str, str] = Field(default_factory=dict)
+    state_bins: list[int] | None = None
+    observation: str = ""
+    instruction: str = ""
+    reasoning: str | None = None
+    answer: str = ""
+    actions: list[int] | None = None
+    done: bool = False
+    loss: bool = True
+
+    @model_validator(mode="after")
+    def check_step(self):
+        if sum((self.reasoning is not None, self.actions is not None, self.done)) != 1:
+            raise ValueError("Each step requires exactly one of reasoning, actions or done=true")
+        if self.reasoning == "" or (self.answer and not self.reasoning):
+            raise ValueError("An answer requires a nonempty reasoning turn")
+        if self.actions is not None and not self.actions:
+            raise ValueError("Empty action block")
+        if self.state_bins is not None and (
+            len(self.state_bins) != 20 or any(not 0 <= i < 256 for i in self.state_bins)
+        ):
+            raise ValueError("state_bins requires 20 integers in [0, 256)")
+        if any(not key or not path for key, path in self.images.items()):
+            raise ValueError("Each camera needs a name and path")
+        if not (self.images or self.state_bins or self.observation or self.instruction):
+            raise ValueError("A step needs a camera, state, observation or instruction")
+        return self
+
+
+class Episode(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
+    task: str = Field(min_length=1)
+    episode_id: str | None = None
+    steps: list[Step] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def check_episode(self):
+        if any(step.done for step in self.steps[:-1]):
+            raise ValueError("done must be the last step")
+        if not any(step.loss for step in self.steps):
+            raise ValueError("No supervised decisions in this episode")
+        text = [self.task]
+        for step in self.steps:
+            text.extend([*step.images, step.observation, step.instruction, step.reasoning or "", step.answer])
+        if any(marker in value for value in text for marker in ("<|", "<think>", "</think>")):
+            raise ValueError("Supply plain text without control tokens")
+        return self
+
+
+def messages(row, root: Path, *, predict=None):
+    """Render through the current observation. Never open a future frame."""
+    turns, images = [], []
+    for index, step in enumerate(row["steps"]):
+        content = []
+        for name, path in step.get("images", {}).items():
+            content.extend([{"type": "text", "text": f"{name}: "}, {"type": "image"}])
+            with Image.open(root / path) as img:
+                images.append(img.convert("RGB"))
+        if step.get("state_bins") is not None:
+            bins = " ".join(f"{i:03d}" for i in step["state_bins"])
+            content.append({"type": "text", "text": f"State: {bins};"})
+        text = [step.get("observation"), row["task"] if index == 0 else None, step.get("instruction")]
+        content.append({"type": "text", "text": "\n".join(filter(None, text))})
+        turns.append({"role": "user", "content": content})
+        if index == predict:
+            break
+        if step.get("reasoning"):
+            reply = {"reasoning_content": step["reasoning"], "content": step.get("answer", "")}
+        else:
+            codes = step.get("actions", [])
+            value = ROBOT_TASK_DONE_TOKEN if step.get("done") else "".join(action_token_str(i) for i in codes)
+            reply = {"is_action_turn": True, "content": value}
+        turns.append({"role": "assistant", **reply})
+    return turns, images
+
+
+def validate_codes(row, encoder):
+    if not encoder.slots:
+        raise ValueError("Episode training requires an Ora action checkpoint")
+    for step in row["steps"]:
+        if step.get("actions") is not None:
+            encoder.validate_actions(step["actions"])
+
+
+def episode_batch(row, encoder, max_length):
+    """One causal sequence, supervising each enabled assistant span once."""
+    validate_codes(row, encoder)
+    turns, images = messages(row, encoder.root)
+    tok = encoder.tokenizer
+    rendered = tok.apply_chat_template(
+        turns,
+        chat_template=encoder.processor.chat_template,
+        tokenize=False,
+        enable_thinking=True,
+        add_generation_prompt=False,
+    )
+    batch = dict(encoder.processor(text=rendered, images=images or None, return_tensors="pt"))
+    ids = batch["input_ids"][0]
+    if len(ids) > max_length:
+        raise ValueError(
+            f"Episode {row.get('episode_id', '')} needs {len(ids)} tokens, exceeds --max-length {max_length}"
+        )
+    start = tok.convert_tokens_to_ids("<|im_start|>")
+    starts = (ids == start).nonzero().flatten().tolist()
+    ends = (ids == encoder.eos).nonzero().flatten().tolist()
+    if len(starts) != len(turns) or len(ends) != len(turns):
+        raise ValueError("Episode framing does not match the Ora template")
+    header = tok.encode("<|im_start|>assistant\n", add_special_tokens=False)
+    labels = torch.full_like(ids, -100)
+    for step, left, right in zip(row["steps"], starts[1::2], ends[1::2], strict=True):
+        begin = left + len(header)
+        if ids[left:begin].tolist() != header or begin >= right:
+            raise ValueError("Invalid assistant header or empty decision")
+        # Streaming appends the action and done delimiters itself. Text learns its stop token.
+        stop = right + int(bool(step.get("reasoning")))
+        if step.get("loss", True):
+            labels[begin:stop] = ids[begin:stop]
+    batch["labels"] = labels.unsqueeze(0)
+    return batch
