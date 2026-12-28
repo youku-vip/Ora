@@ -3,6 +3,8 @@
   "model": "/data/Ora-BF16",
   "data": "/data/train.jsonl",
   "output": "outputs/sft_full",
+  "action_input": "auto",
+  "backbone_only": false,
   "use_lora": false,
   "lora_config": "lora.json",
   "bf16": true,

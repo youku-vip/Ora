@@ -1,0 +1,1 @@
+{"task":"Close the right gripper.","episode_id":"synthetic-raw","steps":[{"observation":"Both grippers are open.","reasoning":"Only the right gripper should close.","actions":[3,2121,3243,2784,3711]},{"observation":"Right gripper closed, left gripper open.","done":true}]}

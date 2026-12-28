@@ -8,18 +8,17 @@ from PIL import Image
 
 from ora.models.qwen3_vl_action.action_content import tokenizer_action_vocab_layout
 
+from .actions import prepare_actions
 from .episodes import Episode, episode_batch, messages, validate_codes
 
 TEMPLATE = (Path(__file__).parents[1] / "models/qwen3_5/chat_templates/qwen3_5.jinja").read_text()
 
 
-def read_rows(path):
+def read_rows(path, model_dir=None, action_input="auto"):
     rows = []
     with path.open() as stream:
-        for n, line in enumerate(stream, 1):
-            if not line.strip():
-                continue
-            row = json.loads(line)
+        records = ((n, json.loads(line)) for n, line in enumerate(stream, 1) if line.strip())
+        for n, row in prepare_actions(records, model_dir, action_input):
             if "steps" in row:
                 try:
                     rows.append(Episode.model_validate(row).model_dump(exclude_none=True))

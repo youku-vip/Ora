@@ -54,16 +54,16 @@ def default_reward(row, prediction):
         step = row["steps"][-1]
         if step.get("done"):
             return float(prediction.get("done", False))
-        if "actions" in step:
-            if "actions" not in prediction:
-                return 0.0
-            return default_reward(step, prediction["actions"])
-        if "reasoning" not in prediction:
+        if bool(step.get("reasoning")) != bool(prediction.get("reasoning")):
             return 0.0
-        scores = [default_reward({"answer": step["reasoning"]}, prediction["reasoning"])]
-        if step.get("answer"):
-            scores.append(default_reward(step, prediction["answer"]))
-        return sum(scores) / len(scores)
+        output = "actions" if "actions" in step else "answer"
+        if not prediction.get(output):
+            return 0.0
+        result = default_reward(step, prediction[output])
+        if not step.get("reasoning"):
+            return result
+        reasoning = default_reward({"answer": step["reasoning"]}, prediction["reasoning"])
+        return (reasoning + result) / 2
     if isinstance(prediction, list):
         return sum(a == b for a, b in zip(row["actions"], prediction, strict=True)) / len(prediction)
     return SequenceMatcher(None, row["answer"].strip().casefold(), prediction.strip().casefold()).ratio()
@@ -97,29 +97,47 @@ class EpisodeWindow:
         tok = encoder.tokenizer
         self.encoder = encoder
         self.think = tok.convert_tokens_to_ids("<think>")
+        self.close = tok.convert_tokens_to_ids("</think>")
+        self.separator = tok.encode("\n\n", add_special_tokens=False)
         self.done = tok.convert_tokens_to_ids(ROBOT_TASK_DONE_TOKEN)
         self.end = encoder.eos
         self.step = None
         self.masks = None
-        if self.done is None or self.think is None:
+        if None in (self.done, self.think, self.close):
             raise ValueError("Missing Ora turn markers")
 
-    def support(self, first, positions):
-        """0 routes the turn, 1 continues actions, 2 generates text, 3 closes a fixed turn."""
-        action = (first >= self.encoder.offset) & (first < self.encoder.offset + self.encoder.size)
-        kind = torch.where(action, torch.where(positions < self.encoder.slots, 1, 3), 2)
-        return torch.where(positions == 0, 0, torch.where(first == self.done, 3, kind))
+    def support(self, tokens):
+        """For each sampled token, select the mask for the following token."""
+        offset = self.encoder.offset
+        actions = ((tokens >= offset) & (tokens < offset + self.encoder.size)).long().cumsum(1)
+        # 0 starts a turn, 1 continues actions, 2 reasons, 3 terminates,
+        # 4 chooses reply or actions, 5 continues a reply, 6+ emits template spacing.
+        closed = (tokens == self.close).long().cumsum(1)
+        age = closed.cumsum(1) - 1
+        kind = torch.where(age < 0, 2, torch.where(age == len(self.separator), 4, 5))
+        if self.separator:
+            kind = torch.where((age >= 0) & (age < len(self.separator)), 6 + age, kind)
+        kind = torch.where(actions > 0, torch.where(actions < self.encoder.slots, 1, 3), kind)
+        return torch.where(tokens[:, :1] == self.done, 3, kind)
 
     def masks_for(self, scores):
         if self.masks is None or self.masks.device != scores.device:
-            masked = torch.ones(4, scores.size(-1), device=scores.device, dtype=torch.bool)
+            masked = torch.ones(6 + len(self.separator), scores.size(-1), device=scores.device, dtype=torch.bool)
             offset = self.encoder.offset
             masked[:2, offset : offset + self.encoder.size] = False
             masked[0, [self.think, self.done]] = False
             masked[2, :offset] = False
             for token in ("<|image_pad|>", "<|video_pad|>", "<|im_start|>", "<think>"):
                 masked[2, self.encoder.tokenizer.convert_tokens_to_ids(token)] = True
+            masked[5] = masked[2]
+            masked[5, self.close] = True
+            masked[4] = masked[5]
+            masked[4, offset : offset + self.encoder.size] = False
+            masked[4, self.end] = True
+            masked[2, self.end] = True
             masked[3, self.end] = False
+            for index, token in enumerate(self.separator):
+                masked[6 + index, token] = False
             self.masks = masked
         return self.masks
 
@@ -129,37 +147,50 @@ class EpisodeWindow:
             ids = args[0]
         scores = output.logits
         if self.step is not None:
-            # Only the first sampled token is needed even when the KV cache
-            # supplies a single input ID for each subsequent generation call.
-            if self.step <= 1:
-                self.first = ids[:, -1:]
-            kind = self.support(self.first, torch.tensor(self.step, device=ids.device))
+            # Cached generation may only supply the last token. Ignore all prompt history.
+            if self.step == 0:
+                self.prefix = ids[:, :0]
+                kind = torch.zeros_like(ids[:, -1:])
+            else:
+                self.prefix = torch.cat((self.prefix, ids[:, -1:]), dim=1)
+                kind = self.support(self.prefix)[:, -1:]
             self.step += 1
             selected = scores[:, -1:]
         else:
-            # TRL asks for the completion length + 1 logits, then discards the last.
             n = kwargs.get("logits_to_keep", 0) - 1
             if n < 1 or scores.size(1) != n + 1:
                 raise ValueError("Expected TRL completion-only logits for episode scoring")
-            kind = self.support(ids[:, -n:][:, :1], torch.arange(n, device=ids.device))
+            # Never use the token being scored to choose its own mask.
+            kind = torch.nn.functional.pad(self.support(ids[:, -n:-1]), (1, 0))
             selected = scores[:, :-1]
         selected.masked_fill_(self.masks_for(scores)[kind], -1e4)
 
 
 def decode_turn(encoder, ids):
-    if ids and ids[-1] == encoder.eos:
-        ids = ids[:-1]
-    if not ids:
+    """Decode a complete decision, rejecting truncated reasoning and partial action blocks."""
+    if len(ids) < 2 or ids[-1] != encoder.eos:
         return {}
+    ids = list(ids[:-1])
     tok = encoder.tokenizer
-    if ids[0] == tok.convert_tokens_to_ids(ROBOT_TASK_DONE_TOKEN):
+    if ids == [tok.convert_tokens_to_ids(ROBOT_TASK_DONE_TOKEN)]:
         return {"done": True}
-    if encoder.offset <= ids[0] < encoder.offset + encoder.size:
-        codes = [i - encoder.offset for i in ids]
-        encoder.validate_actions(codes)
-        return {"actions": codes}
-    text = tok.decode(ids, skip_special_tokens=False)
-    reasoning, separator, answer = text.removeprefix("<think>").partition("</think>")
-    if not separator:
-        return {}
-    return {"reasoning": reasoning.strip(), "answer": answer.strip()}
+    result = {}
+    if ids[0] == tok.convert_tokens_to_ids("<think>"):
+        close = tok.convert_tokens_to_ids("</think>")
+        if close not in ids:
+            return {}
+        split = ids.index(close)
+        result["reasoning"] = tok.decode(ids[1:split], skip_special_tokens=False).strip()
+        ids = ids[split + 1 :]
+        separator = tok.encode("\n\n", add_special_tokens=False)
+        if ids[: len(separator)] == separator:
+            ids = ids[len(separator) :]
+        if not result["reasoning"] or not ids:
+            return {}
+    codes = [i - encoder.offset for i in ids]
+    if any(0 <= code < encoder.size for code in codes):
+        if len(codes) != encoder.slots or not all(0 <= code < encoder.size for code in codes):
+            return {}
+        return {**result, "actions": codes}
+    answer = tok.decode(ids, skip_special_tokens=False).strip()
+    return {**result, "answer": answer} if result and answer else {}

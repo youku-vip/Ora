@@ -120,12 +120,12 @@ The launcher uses all visible GPUs by default. Set `CUDA_VISIBLE_DEVICES=0,1,2,3
 
 ### 2. Prepare SFT and GRPO data
 
-Use **one task per JSONL line**. Its ordered `steps` form a single conversation, following [Ora's interaction model](https://ora-omni.github.io/) and the repository's [turn protocol](ora/inference/trtllm/turn_protocol.py). This JSONL schema is local to the trainer. Each new observation extends the previous context. At the bare assistant header the policy chooses its first token, which starts reasoning, an action block or task completion.
+Use **one task per JSONL line**. Its ordered `steps` form a single conversation, following [Ora's interaction model](https://ora-omni.github.io/). This JSONL schema is local to the trainer. Each new observation extends the previous context. At the bare assistant header the policy chooses its first token, which starts reasoning, an action block or task completion.
 
 A compact example uses text observations to illustrate a mid-task instruction change. [episodes.jsonl](examples/training/episodes.jsonl) includes camera and state inputs for an interruption, a recovery and a grasp retry. These synthetic traces reuse [one photo](docs/media/ora-bowl-demo.jpg) with invented states and codes. Use them only to check the pipeline.
 
 ```jsonl
-{"episode_id":"switch","task":"Point to the blue bowl.","steps":[{"observation":"Blue on right, yellow on left.","reasoning":"The requested bowl is on the right."},{"observation":"Gripper centered.","actions":[55,21,95,1102,301]},{"observation":"Gripper moving right.","instruction":"Switch to yellow.","reasoning":"The new target is on the left.","answer":"Switching to yellow."},{"observation":"Gripper above the table.","actions":[314,912,270,11,4]},{"observation":"Gripper points at yellow.","done":true}]}
+{"episode_id":"switch","task":"Point to the blue bowl.","steps":[{"observation":"Blue on right, yellow on left.","reasoning":"The requested bowl is on the right.","actions":[10,33,712,98,178]},{"observation":"Gripper centered.","actions":[55,21,95,1102,301]},{"observation":"Gripper moving right.","instruction":"Switch to yellow.","reasoning":"The new target is on the left.","answer":"Switching to yellow."},{"observation":"Gripper above the table.","actions":[314,912,270,11,4]},{"observation":"Gripper points at yellow.","done":true}]}
 ```
 
 | Field | How to record it |
@@ -134,19 +134,44 @@ A compact example uses text observations to illustrate a mid-task instruction ch
 | `steps[].images` | Map camera names to paths relative to the JSONL file, in deployment order, e.g. `{"top":"top/001.jpg","wrist":"wrist/001.jpg"}`. |
 | `state_bins` | 20 integers in 0–255, after applying the checkpoint's state normalization and binning. |
 | `observation`, `instruction` | Current observation text and newly received user input. Supply at least one of images, state, observation or instruction per step. |
-| `reasoning` | Plain text at key decisions such as planning, gripper closure, subtask transitions, interruptions or recovery. Optional `answer` follows the reasoning. The template inserts the think markers. |
-| `actions` | Five local codes in 0–4095 for the current Ora codec. Normalize and encode the recorded action chunk with the matching checkpoint before training. Omit vocabulary offsets and delimiters. |
+| `reasoning` | Plain text at key decisions such as planning, gripper closure, subtask transitions, interruptions or recovery. Follow it with either a reply (`answer`) or an action block (`raw_actions` or `actions`) in the same step. The template inserts the think markers. |
+| `raw_actions` | Five rows of 20 physical values each. Supply unnormalized, observation-relative end-effector actions. The loader normalizes and encodes them with the frozen Ora FSQ codec. |
+| `actions` | Five precomputed local codes in 0–4095 for the same codec. Omit vocabulary offsets and delimiters. |
 | `done` | Set to `true` only on the final step of a completed task. |
 | `loss` | Optional, defaults to `true`. Set to `false` to keep a decision in history without training on it. |
 
-Use **exactly one** of `reasoning`, `actions` or `done: true` per step. After reasoning, append the next observation and then its decision. In the example the first action sees the original plan. The second sees both that action and the revised plan. The earlier decision never sees the later correction.
+Each observation has one assistant turn. Use reasoning followed by a reply or action block, an action block alone, or `done: true`. After `</think>` and template whitespace the model emits the reply or the five action codes immediately, with no intervening observation, end token or new assistant header. In the example the first turn reasons and moves, while the third reasons and replies.
 
-**Gripper closure can prompt reasoning without a new instruction.** In `synthetic-gripper-close`, steps 2 and 5 command closure. At steps 3 and 6 the measured state and scene support different decisions. The first attempt missed the rim, so the policy plans a retry. The second shows contact, so it plans a lift. Steps 4 and 7 still show closed fingers but supervise actions. Align each reasoning turn with the observation available when it occurred. Do not infer a successful grasp from a close command or force reasoning on every closed frame.
+Older reasoning-only steps fail validation. Recover the matching output from the same logged turn. Merging an action conditioned on a later frame would leak future information. This training format extends the [TRT turn protocol](ora/inference/trtllm/turn_protocol.py). The existing first-token TRT router does not execute inline actions after reasoning.
+
+**Gripper closure can prompt reasoning without a new instruction.** In `synthetic-gripper-close`, steps 2 and 5 command closure. At steps 3 and 6 the measured state and scene support different decisions. The first attempt missed the rim, so the same turn includes the retry action. The second shows contact, so the same turn starts lifting. Steps 4 and 7 still show closed fingers but supervise actions. Align each reasoning turn with the observation available when it occurred. Do not infer a successful grasp from a close command or force reasoning on every closed frame.
 
 - **SFT** processes the whole episode as one causal sequence. It supervises each enabled decision once, including its first token. It masks observations, instructions, formatting headers and fixed action/completion delimiters.
 - **GRPO** samples candidates for each enabled step from the recorded history and current observation. Neither the current target nor future frames enter the prompt. This is offline training at individual decisions. It does not roll out the policy in a simulator.
 - Split train and validation data by episode. `max_length` covers all image tokens and history plus the SFT targets or GRPO generation budget. Oversized inputs raise an error. Adjust `image_max_pixels` and the context limit to fit available memory. The walkthrough caps each image at 65,536 pixels. For FSDP, keep vision use consistent across SFT sequences or GRPO prefixes.
 - The legacy single-turn files [sft.jsonl](examples/training/sft.jsonl), [grpo.jsonl](examples/training/grpo.jsonl) and [actions_synthetic.jsonl](examples/training/actions_synthetic.jsonl) still work separately. Do not mix them with episodes. Only legacy GRPO requires separate text and action runs.
+
+#### Raw actions and backbone-only training
+
+Both SFT and GRPO accept [raw actions](examples/training/episodes_raw.jsonl) or [the equivalent codes](examples/training/episodes_codes.jsonl). Set `action_input` to `raw` or `codes` to require that representation. The default `auto` accepts either representation per step. Never supply both on the same step.
+
+For Ora-BF16, each row follows the [policy contract](docs/workflows/trt-inference.md#policy-contract). At observation time `t`, use rows `t+5` through `t+9` relative to the measured pose at `t`. Each arm contributes XYZ displacement, a 6D relative rotation and absolute gripper closure in [0, 1], left arm first. Raw joint logs require conversion to this layout. Loading raw actions runs the CPU codec once per chunk per process. The training target remains discrete. Code-only datasets skip the codec entirely.
+
+Set `backbone_only: true` to update only the language decoder blocks and final norm, freezing the vision tower, input embeddings and output head. With LoRA this restricts updates to trainable PEFT parameters in that backbone. The four presets default to `false` to preserve their original scope. The FSQ codec stays frozen in all modes.
+
+```bash
+# SFT with physical action chunks, no offline quantization step
+bash scripts/train_ora.sh --config configs/training/sft_lora_a100_80g.json \
+    --model "$MODEL" --data examples/training/episodes_raw.jsonl --action-input raw \
+    --output outputs/raw-check --max-steps 2
+
+# GRPO with precomputed codes, updating only backbone weights
+bash scripts/train_ora.sh --config configs/training/grpo_full_a100_80g.json \
+    --model "$MODEL" --data examples/training/episodes_codes.jsonl --action-input codes \
+    --backbone-only --output outputs/codes-check --max-steps 2
+```
+
+These two checks use the same synthetic gripper task. They exercise the data paths independently. Follow the next sections for a sequential SFT and GRPO run.
 
 ### 3. Run SFT and merge its adapter
 
@@ -177,11 +202,11 @@ python -m ora.training merge --model "$POLICY" \
     --adapter outputs/grpo-demo/final --output outputs/grpo-merged
 ```
 
-The default reward checks the decision type, then scores reasoning and any annotated answer by case-insensitive string similarity, actions by matching code positions, and task completion by exact match. A wrong decision type scores zero. These checks can give sparse rewards and do not measure execution success.
+The default reward checks the output type and whether reasoning was expected. For combined turns it averages reasoning similarity with reply similarity or the fraction of matching action codes. Direct actions use code accuracy and completion uses exact match. A wrong decision type scores zero. These checks can give sparse rewards and do not measure execution success.
 
 Use `--reward my_rewards:score` for a custom finite score. For episodes, `score(row, prediction)` receives history through the labeled current step (`row["steps"][-1]`), a zero-based `row["step_index"]` and a predicted decision dictionary. See the [reward example](docs/training.md#grpo). The [alias-aware reward](examples/training/rewards.py) is for legacy text rows only.
 
-- `group_size` sets candidates per decision. With eight GPUs, `batch_size=1` and `group_size=4`, each generation batch needs at least two decision points. Allow at least six tokens in `max_new_tokens` for five codes and a delimiter, and more for reasoning.
+- `group_size` sets candidates per decision. With eight GPUs, `batch_size=1` and `group_size=4`, each generation batch needs at least two decision points. Allow at least six tokens in `max_new_tokens` for five codes and a delimiter, plus room for the entire reasoning block and template spacing on combined turns.
 - The full GRPO preset sets `beta=0` to save memory. A positive value enables the KL penalty and loads a separate frozen reference for full training. LoRA uses the base policy with adapters disabled.
 - Check `reward`, `reward_std`, `grad_norm` and `kl` when enabled. If every candidate in a group gets the same score, that group supplies no preference signal. Check the reward function and sampled answers before scaling up.
 

@@ -73,7 +73,7 @@ def episode():
         {
             "task": "start",
             "steps": [
-                {"observation": "observed", "reasoning": "start"},
+                {"observation": "observed", "reasoning": "start", "actions": [0, 1, 0, 1, 0]},
                 {"state_bins": [1] * 20, "actions": [0, 1, 0, 1, 0], "loss": False},
                 {"observation": "observed", "actions": [1, 1, 0, 1, 1]},
                 {"instruction": "change", "reasoning": "new", "answer": "later"},
@@ -94,7 +94,11 @@ def test_sft_and_grpo_use_identical_causal_prefixes(episode, encoder):
         "<think>",
         "start",
         "</think>",
-        "<|im_end|>",
+        "<|action_0|>",
+        "<|action_1|>",
+        "<|action_0|>",
+        "<|action_1|>",
+        "<|action_0|>",
         "<|action_1|>",
         "<|action_1|>",
         "<|action_0|>",
@@ -142,7 +146,7 @@ def test_only_open_images_through_current_step(episode, encoder):
 def test_turn_routing_matches_sampling_and_scoring(encoder):
     window = EpisodeWindow(encoder)
     # Each row gets exactly the same choice before the first token.
-    ids = torch.tensor([[2, 5, 9, 6, 4, 4, 4], [2, 14, 15, 14, 15, 14, 4], [2, 16, 4, 4, 4, 4, 4]])
+    ids = torch.tensor([[2, 5, 9, 6, 12, 4, 4], [2, 14, 15, 14, 15, 14, 4], [2, 16, 4, 4, 4, 4, 4]])
     scored = SimpleNamespace(logits=torch.zeros(3, 7, 17))
     window(None, (), dict(input_ids=ids, logits_to_keep=7), scored)
     assert (scored.logits[:, 0] == 0).nonzero()[:, 1].tolist() == [5, 14, 15, 16] * 3
@@ -150,6 +154,9 @@ def test_turn_routing_matches_sampling_and_scoring(encoder):
     assert (scored.logits[2, 1] == 0).nonzero().flatten().tolist() == [4]
     assert (scored.logits[1, 5] == 0).nonzero().flatten().tolist() == [4]
     assert scored.logits[0, 1, 14] < -100
+    assert scored.logits[0, 3, 14] == scored.logits[0, 3, 12] == 0
+    assert scored.logits[0, 3, 4] < -100
+    assert scored.logits[0, 4, 14] < -100
     window.step = 0
     for j in range(6):
         out = SimpleNamespace(logits=torch.zeros(3, 1, 17))
@@ -160,18 +167,41 @@ def test_turn_routing_matches_sampling_and_scoring(encoder):
 def test_episode_rewards_are_decision_specific(episode, encoder):
     ds = Prompts([episode], encoder)
     reward = reward_adapter(encoder, ds, default_reward)
-    assert reward([[5, 9, 6, 4], [15, 15, 14, 15, 15, 4], [16, 4]], [0, 1, 3]) == [1.0, 1.0, 1.0]
+    combined = [5, 9, 6, 14, 15, 14, 15, 14, 4]
+    assert reward([combined, [15, 15, 14, 15, 15, 4], [16, 4]], [0, 1, 3]) == [1.0, 1.0, 1.0]
+    assert reward([[5, 13, 6, 12, 4]], [2]) == [1.0]
+    assert reward([[5, 9, 6, 12, 4], combined[3:], combined[:-2] + [4]], [0, 0, 0]) == [0.0] * 3
     assert reward([[16, 4], [5, 9, 6, 4], [14] * 5 + [4]], [0, 1, 3]) == [0.0, 0.0, 0.0]
     assert decode_turn(encoder, [5, 9]) == {}
+
+
+def test_inline_action_mask_with_template_spacing(encoder):
+    # WordLevel removes whitespace. Use an existing token to simulate the newline token.
+    combined = [5, 9, 6, 11, 14, 15, 14, 15, 14, 4]
+    window = EpisodeWindow(encoder)
+    window.separator = [11]
+    ids = torch.tensor([[2, *combined]])
+    scored = SimpleNamespace(logits=torch.zeros(1, ids.size(1), 17))
+    window(None, (), dict(input_ids=ids, logits_to_keep=ids.size(1)), scored)
+    assert (scored.logits[0, 3] == 0).nonzero().flatten().tolist() == [11]
+    assert scored.logits[0, 4, 14] == scored.logits[0, 4, 12] == 0
+    window.step = 0
+    for j, target in enumerate(combined):
+        out = SimpleNamespace(logits=torch.zeros(1, 1, 17))
+        window(None, (), dict(input_ids=ids[:, j : j + 1]), out)
+        assert out.logits[0, 0, target] == 0
+        torch.testing.assert_close(scored.logits[:, j], out.logits[:, 0])
 
 
 @pytest.mark.parametrize(
     "step",
     [
-        {"actions": [1], "reasoning": "two outputs"},
+        {"actions": [1], "reasoning": "two outputs", "answer": "ambiguous"},
+        {"reasoning": "missing response"},
+        {"reasoning": "invalid", "done": True},
         {"done": True, "loss": False},
         {"state_bins": [256] * 20, "reasoning": "invalid"},
-        {"reasoning": "<think>injected"},
+        {"reasoning": "<think>injected", "actions": [1]},
         {"answer": "missing reasoning"},
     ],
 )
@@ -217,5 +247,7 @@ def test_gripper_closure_reasoning_is_observation_aligned():
         assert contact["reasoning"] not in str(prompt)
         assert turns[len(prompt)]["reasoning_content"] == contact["reasoning"]
         prefix = {**row, "steps": steps[: i + 1]}
-        assert default_reward(prefix, {"reasoning": contact["reasoning"]}) == 1.0
+        assert turns[len(prompt)]["content"].startswith("<|action_")
+        assert default_reward(prefix, {"reasoning": contact["reasoning"], "actions": contact["actions"]}) == 1.0
+        assert default_reward(prefix, {"reasoning": contact["reasoning"]}) == 0.0
         assert default_reward(prefix, {"actions": hold["actions"]}) == 0.0

@@ -70,10 +70,26 @@ def vision_usage(rows, mode):
             yield has_image
 
 
+def restrict_to_backbone(model):
+    """Retain only trainable language backbone parameters, including any PEFT adapters."""
+    for name, param in model.named_parameters():
+        if ".language_model." not in name or ".embed_tokens." in name:
+            param.requires_grad_(False)
+    if not any(p.requires_grad for p in model.parameters()):
+        raise ValueError("No trainable backbone parameters. Check LoRA target modules.")
+
+
 def make_trainer(a: TrainingConfig, world: int):
+    trainer = _build_trainer(a, world)
+    if a.backbone_only:
+        restrict_to_backbone(trainer.model)
+    return trainer
+
+
+def _build_trainer(a: TrainingConfig, world: int):
     common = training_options(a, world)
     full = not a.use_lora
-    rows = read_rows(a.data)
+    rows = read_rows(a.data, a.model, a.action_input)
     if common.get("fsdp") and len(set(vision_usage(rows, a.mode))) > 1:
         raise ValueError("For FSDP use an all-image or all-text dataset per run")
     processor = AutoProcessor.from_pretrained(a.model)
@@ -160,6 +176,7 @@ def main():
         (args.output / "training_config.json").write_text(args.model_dump_json(indent=2, exclude_unset=True) + "\n")
         print(
             f"mode={args.mode} use_lora={args.use_lora} workers={world} bf16={trainer.args.bf16} "
+            f"action_input={args.action_input} backbone_only={args.backbone_only} "
             f"fsdp={trainer.is_fsdp_enabled} cpu_offload={args.cpu_offload}",
             flush=True,
         )

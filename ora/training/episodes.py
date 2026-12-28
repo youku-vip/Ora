@@ -24,10 +24,11 @@ class Step(BaseModel):
 
     @model_validator(mode="after")
     def check_step(self):
-        if sum((self.reasoning is not None, self.actions is not None, self.done)) != 1:
-            raise ValueError("Each step requires exactly one of reasoning, actions or done=true")
-        if self.reasoning == "" or (self.answer and not self.reasoning):
-            raise ValueError("An answer requires a nonempty reasoning turn")
+        if self.reasoning is not None:
+            if not self.reasoning or self.done or bool(self.answer) == (self.actions is not None):
+                raise ValueError("Supply nonempty reasoning with exactly one of answer or actions in the same step")
+        elif self.answer or self.done == (self.actions is not None):
+            raise ValueError("Without reasoning supply actions or done=true")
         if self.actions is not None and not self.actions:
             raise ValueError("Empty action block")
         if self.state_bins is not None and (
@@ -78,12 +79,15 @@ def messages(row, root: Path, *, predict=None):
         turns.append({"role": "user", "content": content})
         if index == predict:
             break
-        if step.get("reasoning"):
-            reply = {"reasoning_content": step["reasoning"], "content": step.get("answer", "")}
+        if step.get("done"):
+            reply = {"is_action_turn": True, "content": ROBOT_TASK_DONE_TOKEN}
         else:
-            codes = step.get("actions", [])
-            value = ROBOT_TASK_DONE_TOKEN if step.get("done") else "".join(action_token_str(i) for i in codes)
-            reply = {"is_action_turn": True, "content": value}
+            value = "".join(action_token_str(i) for i in step.get("actions", [])) or step.get("answer", "")
+            if step.get("reasoning"):
+                # Native template places content immediately after the closed think block.
+                reply = {"reasoning_content": step["reasoning"], "content": value}
+            else:
+                reply = {"is_action_turn": True, "content": value}
         turns.append({"role": "assistant", **reply})
     return turns, images
 
@@ -126,7 +130,7 @@ def episode_batch(row, encoder, max_length):
         if ids[left:begin].tolist() != header or begin >= right:
             raise ValueError("Invalid assistant header or empty decision")
         # Streaming appends the action and done delimiters itself. Text learns its stop token.
-        stop = right + int(bool(step.get("reasoning")))
+        stop = right + int(bool(step.get("answer")))
         if step.get("loss", True):
             labels[begin:stop] = ids[begin:stop]
     batch["labels"] = labels.unsqueeze(0)

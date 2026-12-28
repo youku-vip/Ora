@@ -16,6 +16,8 @@ class TrainingConfig(BaseModel):
     output: Path
     data: Path | None = None
     adapter: Path | None = None
+    action_input: Literal["auto", "raw", "codes"] = "auto"
+    backbone_only: bool = False
     use_lora: bool | None = None
     lora_config: Path | None = None
     rank: int | None = None
@@ -74,7 +76,8 @@ def parse_args(argv=None):
         parser.add_argument(f"--{name}", type=int)
     for name in ("lr", "epochs", "warmup-ratio", "max-grad-norm", "weight-decay"):
         parser.add_argument(f"--{name}", type=float)
-    for name in ("cpu-offload", "bf16", "gradient-checkpointing", "use-lora"):
+    parser.add_argument("--action-input", choices=["auto", "raw", "codes"])
+    for name in ("backbone-only", "cpu-offload", "bf16", "gradient-checkpointing", "use-lora"):
         parser.add_argument(f"--{name}", action=argparse.BooleanOptionalAction)
     parser.add_argument("--no-lora", action="store_false", dest="use_lora")
     peft = parser.add_argument_group("PEFT")

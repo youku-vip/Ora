@@ -3,6 +3,8 @@
   "model": "/data/Ora-BF16",
   "data": "/data/grpo.jsonl",
   "output": "outputs/grpo_lora",
+  "action_input": "auto",
+  "backbone_only": false,
   "use_lora": true,
   "lora_config": "lora.json",
   "bf16": true,
