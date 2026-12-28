@@ -1,0 +1,4 @@
+{"prompt":"Which bowl is immediately to the left of the blue bowl in the front row? Give one color.","images":["../../docs/media/ora-bowl-demo.jpg"],"answer":"yellow"}
+{"prompt":"What color is the front right bowl? Give one color.","images":["../../docs/media/ora-bowl-demo.jpg"],"answer":"blue","aliases":["light blue"]}
+{"prompt":"How many bowls are in the front row? Give one digit.","images":["../../docs/media/ora-bowl-demo.jpg"],"answer":"2","aliases":["two"]}
+{"prompt":"Is the purple bowl behind the blue one? Reply yes or no.","images":["../../docs/media/ora-bowl-demo.jpg"],"answer":"yes"}

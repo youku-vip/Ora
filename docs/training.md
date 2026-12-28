@@ -24,6 +24,24 @@ export DATA=/data/train.jsonl
 
 每行必须包含非空 prompt 和 answer、actions 两者之一。省略 images 可训练纯文本。使用与该策略配套的动作分词器和归一化统计预先得到局部码，当前 Ora 为 5 个 0 到 4095 的整数。程序核对 action_config.json 和词表并添加偏移。动作提示跳过思考块。监督损失只覆盖目标及结束符。分布式全量训练要求同一次运行中所有样本都带图，或者全部不带图，以保持视觉分支的参与情况一致。
 
+## 用仓库示例跑通两个阶段
+
+[SFT 样本](../examples/training/sft.jsonl)和 [GRPO 样本](../examples/training/grpo.jsonl)都引用仓库已有的[机械臂与碗的照片](media/ora-bowl-demo.jpg)。前者用答案计算监督损失，后者用答案给模型生成的候选打分。[模拟动作样本](../examples/training/actions_synthetic.jsonl)只用于核对数据格式，不能当作真实机器人示范。
+
+完成上面的环境准备后，在仓库根目录执行以下命令。两阶段各训练两步。每次合并适配器都使用该阶段实际加载的基座。
+
+```bash
+bash scripts/train_ora.sh --config configs/training/sft_lora_a100_80g.json \
+    --model "$MODEL" --data examples/training/sft.jsonl --output outputs/sft-demo --max-steps 2
+python -m ora.training merge --model "$MODEL" --adapter outputs/sft-demo/final --output outputs/sft-merged
+
+bash scripts/train_ora.sh --config configs/training/grpo_lora_a100_80g.json \
+    --model outputs/sft-merged --data examples/training/grpo.jsonl --output outputs/grpo-demo --max-steps 2
+python -m ora.training merge --model outputs/sft-merged --adapter outputs/grpo-demo/final --output outputs/grpo-merged
+```
+
+检查 `outputs/grpo-merged` 中的模型、分词器和动作配置。切换到真实数据时，请更换输出目录，移除两步限制，并留出独立验证集。要接受多个正确答案，可在 GRPO 命令中添加 `--reward examples.training.rewards:exact_answer`，使用[示例奖励函数](../examples/training/rewards.py)读取 `aliases`。
+
 ## 多张 A100 80GB
 
 从以下四套配置选一套。它们面向单机多卡的 Ora 9B BF16，均开启梯度检查点，每卡每个微步处理 1 条样本或候选。参数是起点，尚未在 A100 上实测显存和吞吐。

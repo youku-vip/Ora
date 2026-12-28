@@ -1,0 +1,4 @@
+{"prompt":"How many bowls are on the table? Give just the number.","images":["../../docs/media/ora-bowl-demo.jpg"],"answer":"4"}
+{"prompt":"Name the colors of the two front bowls from left to right.","images":["../../docs/media/ora-bowl-demo.jpg"],"answer":"Yellow and blue."}
+{"prompt":"How many robot arms can you see? Give just the number.","images":["../../docs/media/ora-bowl-demo.jpg"],"answer":"2"}
+{"prompt":"Which bowl is behind the blue bowl? Answer with one color.","images":["../../docs/media/ora-bowl-demo.jpg"],"answer":"Purple"}
