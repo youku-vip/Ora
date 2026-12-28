@@ -53,11 +53,15 @@ class Encoder:
             if self.offset != layout["action_token_offset"] or self.offset + self.size > len(self.tokenizer):
                 raise ValueError("Tokenizer does not match Ora action layout")
 
-    def encode(self, row, device):
+    def images(self, row):
         images = []
         for name in row.get("images", []):
             with Image.open(self.root / name) as image:
                 images.append(image.convert("RGB"))
+        return images
+
+    def encode(self, row, device):
+        images = self.images(row)
         content = [{"type": "image"} for _ in images] + [{"type": "text", "text": row["prompt"]}]
         action = row.get("actions") is not None
         prompt = self.tokenizer.apply_chat_template(
@@ -71,17 +75,20 @@ class Encoder:
         inputs = self.processor(text=prompt, images=images or None, return_tensors="pt").to(device)
         if action:
             codes = row["actions"]
-            if (
-                not self.slots
-                or not isinstance(codes, list)
-                or len(codes) != self.slots
-                or any(type(i) is not int or not 0 <= i < self.size for i in codes)
-            ):
-                raise ValueError(f"Expected {self.slots} local action codes in [0, {self.size})")
+            self.validate_actions(codes)
             ids = [self.offset + i for i in codes]
         else:
             ids = self.tokenizer.encode(row["answer"].strip(), add_special_tokens=False)
         return inputs, torch.tensor([ids + [self.eos]], device=device)
+
+    def validate_actions(self, codes):
+        if (
+            not self.slots
+            or not isinstance(codes, list)
+            or len(codes) != self.slots
+            or any(type(i) is not int or not 0 <= i < self.size for i in codes)
+        ):
+            raise ValueError(f"Expected {self.slots} local action codes in [0, {self.size})")
 
 
 def append_tokens(prompt, completion):
@@ -91,3 +98,43 @@ def append_tokens(prompt, completion):
         if key in prompt:
             batch[key] = torch.nn.functional.pad(prompt[key], (0, completion.size(1)), value=value)
     return batch
+
+
+class SupervisedCollator:
+    def __init__(self, encoder, max_length):
+        self.encoder = encoder
+        self.max_length = max_length
+
+    def __call__(self, rows):
+        (row,) = rows
+        prompt, target = self.encoder.encode(row, "cpu")
+        batch = append_tokens(prompt, target)
+        if batch["input_ids"].size(1) > self.max_length:
+            raise ValueError("Example exceeds --max-length including completion")
+        batch["labels"] = torch.nn.functional.pad(target, (prompt["input_ids"].size(1), 0), value=-100)
+        return batch
+
+
+class Prompts(torch.utils.data.Dataset):
+    """Decode camera images lazily, retaining row indices for custom rewards."""
+
+    def __init__(self, rows, encoder):
+        self.rows = rows
+        self.encoder = encoder
+        self.action = rows[0].get("actions") is not None
+        for row in rows:
+            if (row.get("actions") is not None) != self.action:
+                raise ValueError("Use separate GRPO runs for action and language rewards")
+            if self.action:
+                encoder.validate_actions(row["actions"])
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, index):
+        row = self.rows[index]
+        return {
+            "prompt": [{"role": "user", "content": row["prompt"]}],
+            "images": self.encoder.images(row),
+            "row_index": index,
+        }

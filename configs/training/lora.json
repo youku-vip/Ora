@@ -1,0 +1,9 @@
+{
+  "r": 16,
+  "lora_alpha": 32,
+  "lora_dropout": 0.0,
+  "bias": "none",
+  "use_rslora": false,
+  "use_dora": false,
+  "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "out_proj", "gate_proj", "up_proj", "down_proj"]
+}

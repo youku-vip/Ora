@@ -94,8 +94,8 @@ The [real-robot playground guide](docs/launch-real-playground.md) walks through 
 
 ## Training
 
-Use the [multi-GPU training guide](docs/training.md) for full SFT with FSDP2 or LoRA tuning of the BF16 policy. It covers image prompts, language answers, encoded robot actions and adapter merging.
+Use the [multi-GPU training guide](docs/training.md) for TRL SFTTrainer with FSDP2 or [configurable PEFT LoRA](configs/training/lora.json) on the BF16 policy. It covers image prompts, language answers, encoded robot actions and adapter merging.
 
 ## Reinforcement learning
 
-The [GRPO trainer](docs/training.md#grpo) samples groups of text or action completions and supports custom Python rewards.
+The [TRL GRPOTrainer integration](docs/training.md#grpo) samples groups of text or action completions and supports custom Python rewards.

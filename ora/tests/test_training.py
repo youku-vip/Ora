@@ -6,8 +6,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from ora.training.data import Encoder, append_tokens, read_rows
-from ora.training.objectives import PolicyWindow, advantages, default_reward, grpo_loss, log_probs
+from ora.training.data import Encoder, SupervisedCollator, read_rows
+from ora.training.model import lora_config
+
+pytest.importorskip("trl")
+from ora.training.__main__ import parse_args
+from ora.training.objectives import PolicyWindow, default_reward, reward_adapter
 
 pytestmark = pytest.mark.cpu
 
@@ -19,40 +23,46 @@ def test_prompt_mask_and_shift():
         "mm_token_type_ids": torch.tensor([[0, 1, 0]]),
     }
     completion = torch.tensor([[2, 0]])
-    batch = append_tokens(prompt, completion)
+    encoder = SimpleNamespace(encode=lambda row, device: (prompt, completion))
+    batch = SupervisedCollator(encoder, 5)([{}])
     assert batch["mm_token_type_ids"].tolist() == [[0, 1, 0, 0, 0]]
     assert batch["attention_mask"].sum() == 5
-    logits = torch.randn(1, 5, 4, requires_grad=True)
-
-    def forward(logits_to_keep, **kwargs):
-        assert kwargs["input_ids"].tolist() == [[1, 2, 3, 2, 0]]
-        return SimpleNamespace(logits=logits[:, -logits_to_keep:])
-
-    result = log_probs(forward, prompt, completion)
-    expected = logits.log_softmax(-1)[0, [2, 3], [2, 0]]
-    torch.testing.assert_close(result[0], expected)
-    result.sum().backward()
-    assert not logits.grad[:, [0, 1, 4]].any()
+    assert batch["labels"].tolist() == [[-100, -100, -100, 2, 0]]
+    with pytest.raises(ValueError, match="max-length"):
+        SupervisedCollator(encoder, 4)([{}])
 
 
-def test_group_rewards_and_gradient():
-    rewards = torch.tensor([1.0, 0.0])
-    adv = advantages(rewards)
-    assert adv[0] > 0 and adv[1] < 0
-    assert not advantages(torch.ones(3)).any()
+def test_action_window_and_reward():
+    encoder = SimpleNamespace(offset=1, size=2, validate_actions=lambda ids: None)
+    window = PolicyWindow(encoder, True)
+    scores = window(None, None, torch.zeros(1, 4))
+    assert scores.softmax(-1).tolist() == [[0.0, 0.5, 0.5, 0.0]]
+    rows = [{"actions": [1, 0]}]
+    assert reward_adapter(encoder, rows, default_reward)([[2, 2]], [0]) == [0.5]
+    with pytest.raises(ValueError, match="Non-finite"):
+        reward_adapter(encoder, rows, lambda row, pred: float("nan"))([[1, 2]], [0])
+
+
+def test_lora_overrides(tmp_path):
+    path = tmp_path / "lora.json"
+    path.write_text(json.dumps({"r": 32, "lora_alpha": 64, "lora_dropout": 0.05, "use_rslora": True}))
+    opts = ["--model", "m", "--data", "d", "--output", "o", "--lora-config", str(path)]
+    config = lora_config(
+        parse_args(["lora", *opts, "--rank", "8", "--target-modules", "q_proj,v_proj", "--no-use-rslora"])
+    )
+    assert config.r == 8 and config.lora_alpha == 64 and config.lora_dropout == 0.05
+    assert config.target_modules == {"q_proj", "v_proj"} and not config.use_rslora
+    with pytest.raises(ValueError, match="GRPO"):
+        lora_config(parse_args(["grpo", *opts]))
+    assert lora_config(parse_args(["grpo", *opts, "--lora-dropout", "0"])).use_rslora
+
+
+@pytest.mark.parametrize(
+    "flag,value", [("--lora-r", "0"), ("--lora-alpha", "0"), ("--lora-dropout", "1"), ("--target-modules", "q_proj,")]
+)
+def test_invalid_lora_options(flag, value):
     with pytest.raises(ValueError):
-        advantages(torch.tensor([float("nan"), 0.0]))
-    logits = torch.zeros(1, 2, 4, requires_grad=True)
-
-    def forward(**kwargs):
-        return SimpleNamespace(logits=logits * 1.0)
-
-    window = PolicyWindow(SimpleNamespace(offset=1, size=2), True)
-    loss = grpo_loss(forward, None, {"input_ids": torch.tensor([[0]])}, torch.tensor([[2]]), window, adv[0], 0)
-    loss.backward()
-    assert logits.grad[0, 0, 2] < 0 and logits.grad[0, 0, 1] > 0
-    assert not logits.grad[0, 0, [0, 3]].any()
-    assert default_reward({"actions": [1, 2]}, [1, 3]) == 0.5
+        lora_config(parse_args(["lora", "--model", "m", "--data", "d", "--output", "o", flag, value]))
 
 
 def test_data_validation(tmp_path):
