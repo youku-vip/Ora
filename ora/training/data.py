@@ -105,14 +105,35 @@ class SupervisedCollator:
         self.encoder = encoder
         self.max_length = max_length
 
-    def __call__(self, rows):
-        (row,) = rows
+    def _example(self, row):
         prompt, target = self.encoder.encode(row, "cpu")
         batch = append_tokens(prompt, target)
         if batch["input_ids"].size(1) > self.max_length:
             raise ValueError("Example exceeds --max-length including completion")
         batch["labels"] = torch.nn.functional.pad(target, (prompt["input_ids"].size(1), 0), value=-100)
         return batch
+
+    def __call__(self, rows):
+        examples = [self._example(row) for row in rows]
+        if len(examples) == 1:
+            return examples[0]
+        # Right pad only sequence fields. Qwen expects flattened patches and
+        # one grid per image in the same order as the placeholders.
+        width = max(item["input_ids"].size(1) for item in examples)
+        pad_values = {
+            "input_ids": self.encoder.tokenizer.pad_token_id,
+            "labels": -100,
+            "attention_mask": 0,
+            "mm_token_type_ids": 0,
+        }
+        result = {}
+        for key, fill in pad_values.items():
+            fields = [item.get(key, torch.zeros_like(item["input_ids"])) for item in examples]
+            result[key] = torch.cat([torch.nn.functional.pad(x, (0, width - x.size(1)), value=fill) for x in fields])
+        for key in ("pixel_values", "image_grid_thw"):
+            if tensors := [item[key] for item in examples if key in item]:
+                result[key] = torch.cat(tensors)
+        return result
 
 
 class Prompts(torch.utils.data.Dataset):

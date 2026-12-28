@@ -2,12 +2,6 @@
 
 训练入口使用 Hugging Face 格式的 Ora-BF16 策略。支持单轮文本、单图或多图输入，目标为文本或一组已编码的机器人动作。暂不处理视频、原始关节轨迹和在线仿真环境。请勿传入 FP8、NVFP4 或 DFlash2 权重。
 
-| 运行模式 | 训练框架 | 多卡策略 |
-| --- | --- | --- |
-| lora | TRL SFTTrainer + PEFT LoraConfig | Accelerate DDP |
-| sft | TRL SFTTrainer 全量微调 | Accelerate FSDP2 |
-| grpo | TRL GRPOTrainer + PEFT LoraConfig | Accelerate DDP |
-
 ## 准备环境
 
 在仓库根目录执行。沿用项目锁定的 PyTorch、torchvision 和 Transformers，训练依赖单独安装。后续命令在激活的环境中运行。重新执行 uv sync 后需再次安装训练依赖。
@@ -28,35 +22,56 @@ export DATA=/data/train.jsonl
 {"prompt":"拿起红色方块","images":["cam/002.jpg","wrist/002.jpg"],"actions":[21,301,17,4080,993]}
 ```
 
-每行必须包含非空 prompt 和 answer、actions 两者之一。省略 images 可训练纯文本。使用与该策略配套的动作分词器和归一化统计预先得到局部码，当前 Ora 为 5 个 0 到 4095 的整数。程序核对 action_config.json 和词表并添加偏移。动作提示跳过思考块。监督损失只覆盖目标及结束符。分布式全量 SFT 要求同一次运行中所有样本都带图，或者全部不带图，以保持视觉分支的参与情况一致。
+每行必须包含非空 prompt 和 answer、actions 两者之一。省略 images 可训练纯文本。使用与该策略配套的动作分词器和归一化统计预先得到局部码，当前 Ora 为 5 个 0 到 4095 的整数。程序核对 action_config.json 和词表并添加偏移。动作提示跳过思考块。监督损失只覆盖目标及结束符。分布式全量训练要求同一次运行中所有样本都带图，或者全部不带图，以保持视觉分支的参与情况一致。
 
 ## 多张 A100 80GB
 
-脚本默认使用本机全部可见 GPU。可用 CUDA_VISIBLE_DEVICES 选择卡，或设置 NPROC_PER_NODE。监督训练时每卡每次处理一个样本，默认累积 4 次，有效提示数为卡数乘以 4，最后一批可能更小。每轮随机打乱，分布式采样器会补齐尾部。先以独立输出目录试跑，观察峰值显存、主机内存及梯度范数。
+从以下四套配置选一套。它们面向单机多卡的 Ora 9B BF16，均开启梯度检查点，每卡每个微步处理 1 条样本或候选。参数是起点，尚未在 A100 上实测显存和吞吐。
+
+| 训练配置 | 多卡策略 | 学习率 | 梯度累积 | 长度上限 | KL 系数 |
+| --- | --- | --- | --- | --- | --- |
+| [SFT 全量](../configs/training/sft_full_a100_80g.json) | FSDP2 | 1e-5 | 8 | 2048 | — |
+| [SFT LoRA](../configs/training/sft_lora_a100_80g.json) | DDP | 1e-4 | 4 | 2048 | — |
+| [GRPO 全量](../configs/training/grpo_full_a100_80g.json) | FSDP2 | 1e-6 | 8 | 1536 | 0 |
+| [GRPO LoRA](../configs/training/grpo_lora_a100_80g.json) | DDP | 5e-6 | 4 | 2048 | 0.04 |
+
+配置默认从 `/data/Ora-BF16` 加载权重。SFT 读取 `/data/train.jsonl`，GRPO 读取 `/data/grpo.jsonl`。请按需修改 `model`、`data`、`output`，也可以用命令行覆盖。脚本自动使用本机可见 GPU。可用 `CUDA_VISIBLE_DEVICES` 选择卡，或设置 `NPROC_PER_NODE` 指定进程数。
 
 ```bash
-bash scripts/train_ora.sh lora "$MODEL" "$DATA" outputs/check --max-steps 1 --accum 1
-bash scripts/train_ora.sh lora "$MODEL" "$DATA" outputs/lora --rank 16 --lr 1e-4 --epochs 2
-bash scripts/train_ora.sh sft "$MODEL" "$DATA" outputs/sft --lr 1e-5 --epochs 1
+# 先检查两次更新，单独指定输出目录。3% 的预热会让首步学习率为 0。
+bash scripts/train_ora.sh --config configs/training/sft_lora_a100_80g.json \
+    --model "$MODEL" --data "$DATA" --output outputs/check --max-steps 2
+
+# 正式训练，按需选择一条命令
+bash scripts/train_ora.sh --config configs/training/sft_full_a100_80g.json
+bash scripts/train_ora.sh --config configs/training/sft_lora_a100_80g.json
+bash scripts/train_ora.sh --config configs/training/grpo_full_a100_80g.json
+bash scripts/train_ora.sh --config configs/training/grpo_lora_a100_80g.json
 ```
 
-- LoRA 用 DDP，每卡一份 BF16 基座，训练语言模型的注意力、线性注意力和 MLP 投影。默认 rank 16，alpha 为 rank 的两倍。
-- 全量 SFT 使用 FSDP2 分片、BF16 计算和 FP32 主参数。含图时视觉塔也参与训练。建议从 4 至 8 卡开始。2 至 3 卡时脚本自动加 --cpu-offload，更多卡也可手动开启。加载时每个进程先在主机上构造约 36 GB 的 FP32 权重，另需预留导出及卸载空间。卸载会增加主机内存和传输开销。
-- 默认启用梯度检查点，长度上限 2048 包括视觉标记和目标。超长会报错。显存不足时先减小输入分辨率与序列长度。这里只给出起始配置，实际容量和速度需在目标机器验证。
-- 每 100 次更新保存一次，可用 --save-every 修改。最后保存到输出目录下的 final。请使用新的输出目录。Trainer 的 checkpoint 只保存模型和相关元数据，不含优化器和随机状态。全量训练的 final 会另外保留 Ora 动作配置及编解码器文件，请用 final 目录衔接下一阶段。
+### 配置覆盖与显存
 
-全量 SFT 的 final 可直接作为下一阶段的模型目录。LoRA 和 GRPO 输出 PEFT 适配器，可先用单进程在 CPU 上合并到对应基座。
+- `mode` 选 `sft` 或 `grpo`。两者都能用 `"use_lora": true` 开启 LoRA，设为 `false` 训练全部参数。命令行对应 `--use-lora` 和 `--no-lora`。开关只切换训练方式，文件中已有的学习率、累积步数和 KL 系数保持原值。建议直接选用匹配的配置。
+- 优先级为命令行、训练 JSON、内置默认值。JSON 的 `lora_config` 相对该文件所在目录解析，关闭 LoRA 时不加载。其余相对路径以启动目录为准。原来的位置参数命令仍可用。没有设置开关时，`sft` 默认全量，`grpo` 默认 LoRA，旧的 `lora` 等同于 `sft --use-lora`。
+- SFT 每次更新的样本数通常为卡数 × `batch_size` × `accum`。长度上限 `max_length` 包括图片占位符及目标。超长样本会报错。显存紧张时先减少每卡批量、图片分辨率或实际序列长度。
+- LoRA 每卡保留一份基座。全量训练建议 4 至 8 卡。全量配置的 `cpu_offload` 为 `null` 时，2 至 3 卡自动卸载到主机，4 卡及以上默认关闭。可用 `--cpu-offload` 手动开启。全量加载阶段每个进程会先在主机上构造约 36 GB 的 FP32 参数，导出、参考模型和卸载还需额外空间。
+- 可调整 `epochs`、`lr`、`lr_scheduler_type`、`warmup_ratio`、`weight_decay`、`max_grad_norm`、`seed` 等参数。正数 `max_steps` 优先于轮数。运行 `python -m ora.training --help` 查看命令行选项。
+- 使用新输出目录。主进程在 `training_config.json` 记录传入的设置及实际开关。预设每 100 步保存一次，最多保留 2 个中间检查点，分别由 `save_every` 和 `save_total_limit` 控制。检查点不含优化器和随机状态。
+
+### 导出与合并
+
+两种任务都在输出目录下的 `final` 导出权重。全量训练会保留 Ora 动作配置和编解码器，可直接用于下一阶段。LoRA 训练输出 PEFT 适配器，需要独立基座时，用单进程在 CPU 上合并到训练时使用的模型。
 
 ```bash
-python -m ora.training merge --model "$MODEL" --adapter outputs/lora/final --output outputs/merged
+python -m ora.training merge --model "$MODEL" --adapter outputs/sft_lora/final --output outputs/merged
 ```
 
 ## LoRA 配置
 
-lora 和 grpo 都支持 [PEFT 配置文件](../configs/training/lora.json)。优先级从高到低为命令行、JSON、内置默认值。只改 rank 时，JSON 中显式指定的 alpha 保持原值。全量 sft 不加载适配器，需要参数高效监督微调时用 lora 模式。
+SFT 和 GRPO 开启 LoRA 后都支持 [PEFT 配置文件](../configs/training/lora.json)。优先级从高到低为命令行、JSON、内置默认值。只改 rank 时，JSON 中显式指定的 alpha 保持原值。
 
 ```bash
-bash scripts/train_ora.sh lora "$MODEL" "$DATA" outputs/lora-custom \
+bash scripts/train_ora.sh sft "$MODEL" "$DATA" outputs/lora-custom --use-lora \
     --lora-config configs/training/lora.json \
     --rank 32 --lora-alpha 64 --lora-dropout 0.05 \
     --target-modules q_proj,v_proj,in_proj_qkv,out_proj --use-rslora
@@ -72,19 +87,19 @@ bash scripts/train_ora.sh lora "$MODEL" "$DATA" outputs/lora-custom \
 | use_rslora | --use-rslora 或 --no-use-rslora | 按秩的平方根缩放 |
 | use_dora | --use-dora 或 --no-use-dora | 启用或关闭 DoRA |
 
-JSON 还可设置 rank_pattern、alpha_pattern、exclude_modules 和 modules_to_save。后者会额外训练并保存完整模块，请留意显存。训练后在 final/adapter_config.json 核对 PEFT 实际参数。GRPO 要求 bias 为 none 且 lora_dropout 为 0，以便禁用适配器时保留冻结的参考策略，并使采样与评分一致。
+JSON 还可设置 rank_pattern、alpha_pattern、exclude_modules 和 modules_to_save。后者会额外训练并保存完整模块，请留意显存。训练后在 final/adapter_config.json 核对 PEFT 实际参数。GRPO 使用 LoRA 时要求 bias 为 none 且 lora_dropout 为 0，以便禁用适配器时保留冻结的参考策略，并使采样与评分一致。
 
 ## GRPO
 
 请把文本和动作样本拆成两个 JSONL 文件，分别训练。每次运行使用一种输出词表。下面以动作任务为例，也可将基座换成原始 BF16 策略或合并后的目录。
 
 ```bash
-bash scripts/train_ora.sh grpo outputs/sft/final /data/actions.jsonl outputs/grpo \
+bash scripts/train_ora.sh grpo outputs/sft_full/final /data/actions.jsonl outputs/grpo \
     --lora-config configs/training/lora.json \
     --group-size 4 --max-new-tokens 64 --beta 0.04 --lr 5e-6 --accum 2
 ```
 
-TRL 负责组内采样、跨卡汇总奖励、优势标准化、裁剪和 KL 正则化。设置 --beta 0 可关闭 KL 项。每卡每个微步处理一条候选。全局生成批量取卡数与组大小的最小公倍数，数据量至少覆盖一个生成批次。例如 8 卡、组大小 4 时，每批需要至少 2 条提示。--accum 控制梯度累积的微步数。
+TRL 负责组内采样、跨卡汇总奖励、优势标准化、裁剪和 KL 正则化。全量 GRPO 预设用 `beta=0` 节省参考模型显存。设为正值时 TRL 将额外加载冻结参考模型。LoRA 模式通过禁用适配器计算参考概率。可配置 `temperature`、裁剪参数 `epsilon` 和每批候选的复用次数 `num_iterations`。全局生成批量取（卡数 × `batch_size`）与 `group_size` 的最小公倍数，数据量至少覆盖一个生成批次。例如 8 卡、组大小 4 时，每批需要至少 2 条提示。--accum 控制梯度累积的微步数。
 
 策略和冻结参考模型使用相同的输出词表限制。文本生成受 --max-new-tokens 限制，动作生成固定为动作块长度。动作没有额外的 EOS，TRL 可能将其统计为达到长度上限，因此动作训练保留这些样本的损失。
 

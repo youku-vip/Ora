@@ -94,7 +94,12 @@ The [real-robot playground guide](docs/launch-real-playground.md) walks through 
 
 ## Training
 
-Use the [multi-GPU training guide](docs/training.md) for TRL SFTTrainer with FSDP2 or [configurable PEFT LoRA](configs/training/lora.json) on the BF16 policy. It covers image prompts, language answers, encoded robot actions and adapter merging.
+The [multi-GPU training guide](docs/training.md) covers setup, JSONL examples and adapter merging. Run `bash scripts/train_ora.sh --config FILE` with an A100 80GB preset. Both trainers accept `use_lora` and [PEFT settings](configs/training/lora.json).
+
+| TRL trainer | Full training (FSDP2) | LoRA (DDP) |
+| --- | --- | --- |
+| SFTTrainer | [SFT full](configs/training/sft_full_a100_80g.json) | [SFT LoRA](configs/training/sft_lora_a100_80g.json) |
+| GRPOTrainer | [GRPO full](configs/training/grpo_full_a100_80g.json) | [GRPO LoRA](configs/training/grpo_lora_a100_80g.json) |
 
 ## Reinforcement learning
 

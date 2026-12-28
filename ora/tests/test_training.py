@@ -108,3 +108,74 @@ def test_ora_action_encoding(tmp_path):
     assert labels.tolist() == [[3, 2, 1]]
     with pytest.raises(ValueError, match="local action"):
         encoder.encode({"prompt": "move", "actions": [1, 2]}, "cpu")
+
+
+@pytest.mark.parametrize("mode", ["sft", "grpo"])
+@pytest.mark.parametrize("lora", [True, False])
+def test_a100_presets(mode, lora, monkeypatch):
+    from pathlib import Path
+
+    from ora.training.__main__ import training_options
+
+    folder = Path(__file__).resolve().parents[2] / "configs/training"
+    name = f"{mode}_{'lora' if lora else 'full'}_a100_80g.json"
+    args = parse_args(["--config", str(folder / name)])
+    assert args.mode == mode and args.use_lora == lora
+    assert args.lora_config == folder / "lora.json"
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    for cards in [2, 4, 8]:
+        options = training_options(args, cards)
+        assert options["bf16"]
+        assert options["gradient_accumulation_steps"] == args.accum
+        assert options["per_device_train_batch_size"] == args.batch_size
+        if lora:
+            assert "fsdp" not in options and options["gradient_checkpointing"]
+            assert lora_config(args).r == 16
+        else:
+            assert options["fsdp"] and options["fsdp_config"]["version"] == 2
+            assert options["fsdp_config"]["cpu_offload"] == (cards == 2)
+            assert options["fsdp_config"]["activation_checkpointing"]
+    switch = "--no-lora" if lora else "--use-lora"
+    override = parse_args([mode, "--config", str(folder / name), switch, "--lr", "0.00003", "--accum", "3"])
+    assert override.use_lora != lora and override.lr == 3e-5 and override.accum == 3
+    assert training_options(override, 4).get("fsdp", False) == lora
+
+
+@pytest.mark.parametrize(
+    "config",
+    [{"accmu": 2}, {"batch_size": 0}, {"use_lora": "false"}, {"lr": -1}, {"group_size": 4}, {"warmup_ratio": 1.0}],
+)
+def test_reject_invalid_training_config(config, tmp_path):
+    path = tmp_path / "train.json"
+    path.write_text(json.dumps(dict(mode="sft", model="base", output="out", data="data.jsonl", **config)))
+    with pytest.raises(SystemExit):
+        parse_args(["--config", str(path)])
+
+
+def test_legacy_modes():
+    opts = ["--model", "m", "--data", "d", "--output", "o"]
+    assert not parse_args(["sft", *opts]).use_lora
+    assert parse_args(["lora", *opts]).use_lora
+    assert parse_args(["grpo", *opts]).use_lora
+    assert not parse_args(["grpo", *opts, "--no-use-lora"]).use_lora
+
+
+def test_supervised_batch_preserves_patch_order():
+    def encode(i, device):
+        prompt = {
+            "input_ids": torch.ones(1, i, dtype=torch.long),
+            "attention_mask": torch.ones(1, i),
+            "mm_token_type_ids": torch.ones(1, i),
+            "pixel_values": torch.full((i, 4), i),
+            "image_grid_thw": torch.tensor([[1, 1, i]]),
+        }
+        return prompt, torch.tensor([[8, 9]])
+
+    encoder = SimpleNamespace(encode=encode, tokenizer=SimpleNamespace(pad_token_id=7))
+    batch = SupervisedCollator(encoder, 5)([1, 3])
+    assert batch["input_ids"].tolist() == [[1, 8, 9, 7, 7], [1, 1, 1, 8, 9]]
+    assert batch["labels"].tolist() == [[-100, 8, 9, -100, -100], [-100, -100, -100, 8, 9]]
+    assert batch["attention_mask"][0].tolist() == [1, 1, 1, 0, 0]
+    assert batch["mm_token_type_ids"][0].tolist() == [1, 0, 0, 0, 0]
+    assert batch["pixel_values"][:, 0].tolist() == [1, 3, 3, 3]
+    assert batch["image_grid_thw"].tolist() == [[1, 1, 1], [1, 1, 3]]
