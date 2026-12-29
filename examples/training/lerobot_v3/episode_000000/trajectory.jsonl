@@ -1,3 +1,3 @@
-{"frame_index":0,"reasoning":"<think>Only the right gripper should close.</think>","answer":"I will close the right gripper.","replay_action":true}
-{"frame_index":10,"reasoning":"<think>The right gripper is closed.</think>","answer":"The right gripper is closed."}
+{"frame_index":0,"reasoning":"<think>Only the right gripper should close.</think>","answer":"I will close the right gripper."}
+{"frame_index":10,"reasoning":"<think>The right gripper is closed.</think>","answer":"The right gripper is closed.","replay_action":false}
 {"frame_index":15,"done":true}

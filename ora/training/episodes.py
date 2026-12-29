@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ora.models.qwen3_vl_action.action_content import ROBOT_TASK_DONE_TOKEN, action_token_str
 
+from .config import TurnSource, infer_source
 from .media import EmbeddedFrame, VideoFrame, load_images
 
 DIRECT_PREFIX = "<think>\n\n</think>\n\n"
@@ -20,6 +21,7 @@ class Step(BaseModel):
     state_bins: list[int] | None = None
     observation: str = ""
     instruction: str = ""
+    source: TurnSource | None = None
     reasoning: str | None = None
     answer: str = ""
     enable_thinking: bool = True
@@ -41,8 +43,12 @@ class Step(BaseModel):
             if not self.answer:
                 raise ValueError("Empty reasoning")
             self.reasoning = None
-        if self.replay_action and (not self.answer or self.actions is None or not self.enable_thinking):
-            raise ValueError("replay_action requires an autonomous answer and a matching action")
+        if self.source is None:
+            self.source = infer_source(self.instruction)
+        if self.replay_action and (
+            not (self.answer or self.reasoning) or self.actions is None or not self.enable_thinking
+        ):
+            raise ValueError("replay_action requires text and a matching action")
         if not self.enable_thinking and (not self.answer or self.reasoning):
             raise ValueError("Direct replies require answer without reasoning")
         if self.done:
@@ -92,7 +98,13 @@ class Episode(BaseModel):
                 if not (step.images or step.state_bins or step.observation):
                     raise ValueError("Action replay requires a robot observation")
                 step = step.model_copy(
-                    update={"reasoning": None, "answer": "", "instruction": "", "replay_action": False}
+                    update={
+                        "reasoning": None,
+                        "answer": "",
+                        "instruction": "",
+                        "source": "autonomous",
+                        "replay_action": False,
+                    }
                 )
             turns.append(step)
         self.steps = turns

@@ -7,8 +7,29 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeFloat, PositiveFloat, PositiveInt, ValidationError
 
+TurnSource = Literal["autonomous", "user_chat", "user_instruction", "task_prompt"]
 
-class TrainingConfig(BaseModel):
+
+def infer_source(instruction: str) -> TurnSource:
+    if not isinstance(instruction, str):
+        raise ValueError("instruction must be a string")
+    return "user_chat" if instruction.strip() else "autonomous"
+
+
+class ReplaySettings(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    replay_policy: Literal["auto", "always", "never"] = "auto"
+    replay_autonomous_text: bool = True
+    replay_user_reply: bool = False
+
+    def should_replay(self, source: TurnSource) -> bool:
+        if self.replay_policy != "auto":
+            return self.replay_policy == "always"
+        return self.replay_autonomous_text if source in ("autonomous", "task_prompt") else self.replay_user_reply
+
+
+class TrainingConfig(ReplaySettings):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, strict=True)
 
     mode: Literal["sft", "grpo", "lora", "merge"]
@@ -84,6 +105,9 @@ def parse_args(argv=None):
     parser.add_argument("--lerobot-camera-keys", nargs=3)
     parser.add_argument("--lerobot-action-format", choices=["auto", "absolute-eef", "raw", "codes", "sidecar"])
     parser.add_argument("--lerobot-stride", type=int)
+    parser.add_argument("--replay-policy", choices=["auto", "always", "never"])
+    parser.add_argument("--replay-autonomous-text", action=argparse.BooleanOptionalAction)
+    parser.add_argument("--replay-user-reply", action=argparse.BooleanOptionalAction)
     parser.add_argument("--action-input", choices=["auto", "raw", "codes"])
     for name in ("backbone-only", "cpu-offload", "bf16", "gradient-checkpointing", "use-lora"):
         parser.add_argument(f"--{name}", action=argparse.BooleanOptionalAction)

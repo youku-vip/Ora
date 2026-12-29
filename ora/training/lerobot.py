@@ -2,7 +2,9 @@
 
 import json
 from functools import lru_cache
+from typing import get_args
 
+from .config import ReplaySettings, TurnSource, infer_source
 from .directories import ANNOTATION_FIELDS, CAMERA_NAMES, CAMERAS, _records, _state_encoder
 from .export_lerobot import relative_chunk
 
@@ -46,33 +48,52 @@ def _images(sources, timestamp, offset, fps):
     return images
 
 
-def _decisions(frames, labels, mode, stride):
+def _needs_native_action(step, settings, mode):
+    """Decide before sampling. Explicit text-only records never need a future window."""
+    source = step.setdefault("source", infer_source(step.get("instruction", "")))
+    if source not in get_args(TurnSource):
+        raise ValueError(f"Invalid source: {source!r}")
+    text = bool(step.get("reasoning") or step.get("answer"))
+    paired = "actions" in step or "raw_actions" in step
+    text_only = step.pop("text_only", False)
+    if type(text_only) is not bool or (text_only and (not text or paired)):
+        raise ValueError("text_only requires text without an action")
+    if "replay_action" in step and type(step["replay_action"]) is not bool:
+        raise ValueError("replay_action must be a boolean")
+    eligible = text and not text_only and step.get("enable_thinking", True) and not step.get("done")
+    replay = step.get("replay_action", eligible and (paired or mode != "sidecar") and settings.should_replay(source))
+    if replay and not eligible:
+        raise ValueError("replay_action requires a thinking-enabled text turn without text_only or done")
+    if text and paired and not replay:
+        raise ValueError("Explicit action conflicts with text-only policy. Set replay_action=true or remove the action")
+    step["replay_action"] = replay
+    return not paired and not step.get("done") and (not text or replay)
+
+
+def _decisions(frames, labels, mode, stride, settings, tasks):
     """Include every annotated frame even when it is off the regular action grid."""
     size = len(frames)
     if any(index >= size for index in labels):
         raise ValueError("trajectory frame_index is outside the episode")
+    previous = tasks[frames[0]["task_index"]]
     for index, frame in enumerate(frames):
         if index not in labels and (mode == "sidecar" or index % stride):
             continue
         step = labels.get(index, {"frame_index": index}).copy()
         if extra := step.keys() - LABELS:
             raise ValueError(f"Unexpected annotation fields at frame {index}: {sorted(extra)}")
-        text_only = step.pop("text_only", False)
-        if type(text_only) is not bool or (
-            text_only and (not step.get("reasoning") or "actions" in step or "raw_actions" in step)
-        ):
-            raise ValueError("text_only requires reasoning without an action")
-        # Public narration can be followed by a lockstep replay. A manual
-        # chat response can instead be followed by a different capture.
-        replay = step.get("replay_action", False)
-        if replay and (text_only or not step.get("answer") or not step.get("enable_thinking", True)):
-            raise ValueError("replay_action requires an autonomous answer without text_only")
-        reply_only = step.get("answer") and not replay
-        if not (text_only or step.get("done") or reply_only or "actions" in step or "raw_actions" in step):
+        current = tasks[frame["task_index"]]
+        if current != previous and "instruction" not in step:
+            step["instruction"] = current
+            step.setdefault("source", "task_prompt")
+        if _needs_native_action(step, settings, mode):
             if mode == "absolute-eef":
                 if index + 10 > size:
                     if index in labels:
-                        raise ValueError(f"Frame {index} has no complete action window. Supply an explicit target")
+                        raise ValueError(
+                            f"Frame {index} has no complete action window. Supply an explicit target "
+                            "or set replay_action=false for text without a following action."
+                        )
                     continue
                 goals = [f["action"] for f in frames[index + 5 : index + 10]]
                 step["raw_actions"] = relative_chunk(frame["observation.state"], goals)
@@ -82,6 +103,7 @@ def _decisions(frames, labels, mode, stride):
                 step["actions"] = frame["action"]
             else:
                 raise ValueError(f"Missing output at sidecar frame {index}")
+        previous = current
         yield index, step
         if step.get("done"):
             if any(i > index for i in labels):
@@ -89,9 +111,12 @@ def _decisions(frames, labels, mode, stride):
             break
 
 
-def native_records(root, model_dir, *, trajectory_root=None, action_format="auto", stride=None, camera_keys=None):
+def native_records(
+    root, model_dir, *, trajectory_root=None, action_format="auto", stride=None, camera_keys=None, **replay_options
+):
     import pyarrow.parquet as pq
 
+    settings = ReplaySettings(**replay_options)
     info = json.loads((root / "meta/info.json").read_text())
     if info["codebase_version"] != "v3.0":
         raise ValueError("Expected a local LeRobot v3.0 Parquet dataset")
@@ -147,14 +172,10 @@ def native_records(root, model_dir, *, trajectory_root=None, action_format="auto
                     raise ValueError(f"{name}: mismatched Parquet indexes at frame {i}")
             sources = dict(_sources(root, info, meta, keys, path))
             steps = []
-            task = previous = tasks[frames[0]["task_index"]]
+            task = tasks[frames[0]["task_index"]]
             try:
-                for i, step in _decisions(frames, labels, action_format, stride):
+                for i, step in _decisions(frames, labels, action_format, stride, settings, tasks):
                     frame = frames[i]
-                    current = tasks[frame["task_index"]]
-                    if current != previous:
-                        step.setdefault("instruction", current)
-                        previous = current
                     state = frame["observation.state"]
                     if len(state) != 20:
                         raise ValueError("Expected 20D absolute EEF observation.state")

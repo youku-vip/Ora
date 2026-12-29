@@ -96,6 +96,9 @@ def _build_trainer(a: TrainingConfig, world: int):
         trajectory_root=a.trajectory_root,
         action_format=a.lerobot_action_format,
         stride=a.lerobot_stride,
+        replay_policy=a.replay_policy,
+        replay_autonomous_text=a.replay_autonomous_text,
+        replay_user_reply=a.replay_user_reply,
         camera_keys=a.lerobot_camera_keys,
     )
     if common.get("fsdp") and len(set(vision_usage(rows, a.mode))) > 1:

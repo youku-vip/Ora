@@ -1,0 +1,6 @@
+{"frame_index":0,"reasoning":"<think>目标是桌面右侧的红色杯子。</think>","answer":"我会使用右手抓取杯子。"}
+{"frame_index":90,"answer":"我会闭合右侧夹爪。"}
+{"frame_index":120,"reasoning":"<think>杯子已经稳定夹持。</think>","answer":"我会慢慢提起杯子。"}
+{"frame_index":180,"instruction":"你现在在做什么？","answer":"我正在搬运杯子。"}
+{"frame_index":240,"answer":"我会将杯子放入收纳盒。"}
+{"frame_index":300,"done":true}

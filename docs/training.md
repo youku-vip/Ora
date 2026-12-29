@@ -51,11 +51,65 @@ SFT 和 GRPO 都能直接把配置项 `data` 或命令行参数 `--data` 指向�
 
 合成样例里两列的数值恰好相同。真实数据应分别记录实测状态和控制目标。
 
+### 红杯抓放与自动重放
+
+[完整的红杯数据集](../examples/training/lerobot_v3_cup)按 LeRobot v3.0 存储，含 301 帧合成数据、三路示意视频、任务表、状态和动作。它用于检查数据流程，不能用来评估抓取能力。初始任务“将桌面右侧的红色杯子放入收纳盒。”只在任务表中写一次。[全部标注](../examples/training/lerobot_v3_cup/episode_000000/trajectory.jsonl)如下。
+
+```jsonl
+{"frame_index":0,"reasoning":"<think>目标是桌面右侧的红色杯子。</think>","answer":"我会使用右手抓取杯子。"}
+{"frame_index":90,"answer":"我会闭合右侧夹爪。"}
+{"frame_index":120,"reasoning":"<think>杯子已经稳定夹持。</think>","answer":"我会慢慢提起杯子。"}
+{"frame_index":180,"instruction":"你现在在做什么？","answer":"我正在搬运杯子。"}
+{"frame_index":240,"answer":"我会将杯子放入收纳盒。"}
+{"frame_index":300,"done":true}
+```
+
+| 帧号 | 默认来源 | 训练回合 |
+| --- | --- | --- |
+| 0、120 | `autonomous` | 同一回合输出推理和公开说明，随后重放三路图像和状态，新回合预测动作 |
+| 90、240 | `autonomous` | 空思考块后输出说明，重放后预测动作 |
+| 180 | `user_chat` | 回复用户一次，不采样该帧的动作。下个采样点继续使用新观测 |
+| 300 | 结束 | 只预测完成标记 |
+
+把以下字段合入任意一份 SFT 或 GRPO 的 A100 配置。也可以在下文两阶段命令里把数据路径换成 `examples/training/lerobot_v3_cup`，将步长改为 30、上下文长度改为 6144。此处用稀疏采样检查流程，另有 30、60、150、210、270 五个常规动作，共 5 个文本、9 个动作、1 个结束回合。正式训练按实际采样密度调整上下文预算，30 Hz 绝对动作默认步长为 5。
+
+```json
+{
+  "data": "examples/training/lerobot_v3_cup",
+  "lerobot_stride": 30,
+  "action_input": "raw",
+  "image_max_pixels": 65536,
+  "max_length": 6144,
+  "replay_policy": "auto",
+  "replay_autonomous_text": true,
+  "replay_user_reply": false
+}
+```
+
+**判定顺序**
+
+1. 只有包含 `reasoning` 或 `answer` 的标注参与重放。普通动作、只有新指令的动作帧和 `done` 不受策略影响。`text_only: true` 或 `enable_thinking: false` 只训练文本，强制重放会报错。
+2. 逐帧 `replay_action: true/false` 优先级最高。没写时，`replay_policy` 的 `always` 或 `never` 统一开启或关闭可重放文本的动作采样。
+3. 默认 `auto` 优先使用手填的 `source`。省略时，去掉首尾空白后有 `instruction` 视作 `user_chat`，否则视作 `autonomous`。初始任务不算临时指令。任务表变更而标注未写指令时，加载器自动追加新任务并标为 `task_prompt`。
+4. `autonomous` 和 `task_prompt` 使用 `replay_autonomous_text`，默认开启。`user_chat` 和 `user_instruction` 使用 `replay_user_reply`，默认关闭。`source` 只作元数据，不会写入提示词。命令行可用 `--replay-policy never`、`--no-replay-autonomous-text` 或 `--replay-user-reply` 覆盖配置文件。
+
+以下是替换原标注的三个例子，分别演示立即执行新任务、主动询问后等待、用户回复后继续使用同一观测。不要在同一帧追加第二行。
+
+```jsonl
+{"frame_index":90,"instruction":"现在闭爪。","source":"task_prompt","answer":"开始闭爪。"}
+{"frame_index":120,"answer":"请确认抓取位置。","replay_action":false}
+{"frame_index":180,"instruction":"请继续。","answer":"继续搬运。","replay_action":true}
+```
+
+**迁移旧数据**时请复核没有 `instruction` 的 `answer`。以前默认只训练回复，现在默认还训练同帧动作。若日志显示下一动作依赖新观测，或本帧只有结束确认，请设 `replay_action: false`。若要求重放但缺少完整动作窗口，需要提供真实动作块。显式动作与禁用重放冲突时会报错。`sidecar` 不会自动从 Parquet 补动作。自动判断是标注约定，有实测重放信息时优先按记录覆盖。
+
+### 共享分片的夹爪示例
+
 第一条任务为 `Close the right gripper and confirm.`，以下是 `episode_000000/trajectory.jsonl` 的全部内容。
 
 ```jsonl
-{"frame_index":0,"reasoning":"<think>Only the right gripper should close.</think>","answer":"I will close the right gripper.","replay_action":true}
-{"frame_index":10,"reasoning":"<think>The right gripper is closed.</think>","answer":"The right gripper is closed."}
+{"frame_index":0,"reasoning":"<think>Only the right gripper should close.</think>","answer":"I will close the right gripper."}
+{"frame_index":10,"reasoning":"<think>The right gripper is closed.</think>","answer":"The right gripper is closed.","replay_action":false}
 {"frame_index":15,"done":true}
 ```
 
@@ -70,7 +124,7 @@ SFT 和 GRPO 都能直接把配置项 `data` 或命令行参数 `--data` 指向�
 
 ```jsonl
 {"frame_index":0,"reasoning":"<think>Only the left gripper should close.</think>"}
-{"frame_index":5,"answer":"I will keep closing the left gripper.","replay_action":true}
+{"frame_index":5,"answer":"I will keep closing the left gripper."}
 {"frame_index":10,"instruction":"Is the left gripper closed?","enable_thinking":false,"answer":"The left gripper is closed."}
 {"frame_index":15,"done":true}
 ```
@@ -85,14 +139,14 @@ SFT 和 GRPO 都能直接把配置项 `data` 或命令行参数 `--data` 指向�
 | 需要选目标、决定抓取点、应对改令或切换子任务 | `reasoning` | 文本回合结束后重放同帧，另起动作回合 |
 | 闭爪后需要判断接触、空抓或滑落，随后重试或提起 | `reasoning` | 只用当帧已有证据。闭爪指令本身不能证明抓取成功 |
 | 只有判断，后续动作依赖新观测或该帧没有动作 | `reasoning` 和 `text_only: true` | 单独结束文本回合，跳过该帧动作采样 |
-| 自主说明接下来如何抓、交接或放置，紧接着在同一采集帧上执行 | `answer` 和 `replay_action: true`，有推理时加 `reasoning` | 文本回合先结束。重放图像和状态，另起动作回合 |
-| 用户询问进度、需要澄清目标、请求协助或要求完成后告知 | `reasoning` 和 `answer` | 同一文本回合先判断再回复，不生成动作 |
+| 自主说明接下来如何抓、交接或放置，紧接着在同一采集帧上执行 | `answer`，有推理时加 `reasoning` | 文本回合先结束。重放图像和状态，另起动作回合 |
+| 用户询问进度、需要澄清目标、请求协助或要求完成后告知 | `instruction` 和 `answer`，按需加 `reasoning` | 同一文本回合先判断再回复，不生成动作 |
 | 有回复但没有推理内容 | `answer` | 默认生成空思考块后回复。只有操作员明确关闭思考时才加 `enable_thinking: false`，此时由输入预填空块，仅监督回复与结束符 |
 | 任务已确认完成 | 仅 `done: true` | 单独的任务完成标记。需要通知用户时先在较早的帧回复 |
 
 推荐写 `<think>判断</think>`。纯文本和旧版重复起始标签也会规范为一对标签。`answer` 保存 `</think>` 之后的公开文本，包括主动叙述动作计划。没有用户提问也可能有 `answer`。空思考块可省略 `reasoning` 或填 `"<think></think>"`。不要据此关闭思考开关。
 
-为兼容已有标注，有 `answer` 时默认只生成文本。确认下一动作使用相同采集帧时，加 `replay_action: true`，此时不能再设 `text_only: true` 或 `enable_thinking: false`。单文件或可编辑目录还需同时提供实际动作块，原生数据则自动采样。没有 `answer` 时，单独的 `reasoning` 仍按原生采样规则重放。普通纯动作任务可以保留空标注文件。每个采样间隔外的标注帧也会保留。`loss: false` 使该条记录展开的所有回合仅作为历史。
+上述采样策略用于原生 LeRobot 数据。单文件或可编辑目录没有原生动作列，重放需提供实际动作块，有 `answer` 时同时设置 `replay_action: true`。普通纯动作任务可以保留空标注文件。每个采样间隔外的标注帧也会保留。`loss: false` 使该条记录展开的所有回合仅作为历史。
 
 第一条轨迹实际有 5 个助手回合，第二条有 6 个。第一个样例的回合顺序如下，省略具体视觉和动作 token，换行由模板生成。
 

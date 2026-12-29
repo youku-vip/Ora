@@ -104,7 +104,7 @@ def test_sample_uses_only_parquet_actions(tmp_path):
 def test_sparse_labels_override_native_actions(tmp_path):
     labels = [
         dict(frame_index=2, reasoning="<think>Close.<think>", actions=[4] * 5),
-        dict(frame_index=5, reasoning="<think>OK.</think>", answer="Closing."),
+        dict(frame_index=5, instruction="Status?", reasoning="<think>OK.</think>", answer="Closing."),
         dict(frame_index=7, done=True),
     ]
     write_labels(tmp_path, labels)
@@ -161,12 +161,18 @@ def test_native_settings(mode, tmp_path):
                 data=str(ROOT),
                 lerobot_action_format="sidecar",
                 lerobot_stride=5,
+                replay_policy="never",
+                replay_autonomous_text=False,
+                replay_user_reply=True,
                 trajectory_root="annotations",
                 lerobot_camera_keys=["a", "b", "c"],
             )
         )
     )
     args = parse_args(["--config", str(config), "--lerobot-stride", "3"])
+    assert args.replay_policy == "never" and not args.replay_autonomous_text and args.replay_user_reply
+    override = parse_args(["--config", str(config), "--replay-policy", "auto", "--no-replay-user-reply"])
+    assert override.replay_policy == "auto" and not override.replay_user_reply
     assert args.lerobot_action_format == "sidecar" and args.lerobot_stride == 3
     assert args.trajectory_root == Path("annotations") and args.lerobot_camera_keys == ("a", "b", "c")
     with pytest.raises(ValueError, match="camera"):
@@ -200,7 +206,7 @@ def test_text_only_tail_and_replay_instruction(tmp_path):
     write_labels(
         tmp_path,
         [
-            dict(frame_index=2, instruction="Switch", reasoning="Change arm"),
+            dict(frame_index=2, instruction="Switch", source="task_prompt", reasoning="Change arm"),
             dict(frame_index=14, reasoning="Check.", text_only=True),
         ],
     )
@@ -208,3 +214,62 @@ def test_text_only_tail_and_replay_instruction(tmp_path):
     assert [s["frame_index"] for s in steps] == [0, 2, 2, 5, 14]
     assert steps[1]["instruction"] == "Switch" and not steps[2]["instruction"]
     assert "actions" not in steps[-1] and steps[-1]["reasoning"] == "Check."
+
+
+def test_cup_replays_and_chat():
+    root = ROOT.with_name("lerobot_v3_cup")
+    steps = read_rows(root, ROOT, "raw", stride=30)[0]["steps"]
+    assert [s["frame_index"] for s in steps] == [0, 0, 30, 60, 90, 90, 120, 120, 150, 180, 210, 240, 240, 270, 300]
+    for i in (0, 4, 6, 11):
+        text, action = steps[i : i + 2]
+        assert text["source"] == "autonomous" and text["answer"] and "actions" not in text
+        assert text["images"] == action["images"] and text["state_bins"] == action["state_bins"]
+        assert len(action["actions"]) == 5 and not action["instruction"] and not action["answer"]
+    assert steps[9]["source"] == "user_chat" and steps[9]["instruction"] == "你现在在做什么？"
+    assert "actions" not in steps[9] and steps[-1]["done"]
+
+
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        ({}, [0, 2, 4, 6]),
+        (dict(replay_policy="never"), [2, 6]),
+        (dict(replay_policy="always"), [0, 1, 2, 4, 5, 6]),
+        (dict(replay_user_reply=True, replay_autonomous_text=False), [1, 2, 5, 6]),
+    ],
+)
+def test_replay_priority(tmp_path, options, expected):
+    write_labels(
+        tmp_path,
+        [
+            dict(frame_index=0, instruction="  ", answer="Plan"),
+            dict(frame_index=1, instruction="Status?", reasoning="Busy"),
+            dict(frame_index=2, instruction="Go", answer="OK", replay_action=True),
+            dict(frame_index=3, answer="Wait", replay_action=False),
+            dict(frame_index=4, instruction="Go", source="autonomous", answer="OK"),
+            dict(frame_index=5, source="user_chat", answer="Hello"),
+            dict(frame_index=6, instruction="Move"),
+            dict(frame_index=7, answer="Stop", text_only=True),
+            dict(frame_index=8, answer="Direct", enable_thinking=False),
+            dict(frame_index=9, done=True),
+        ],
+    )
+    steps = read_rows(ROOT, ROOT, trajectory_root=tmp_path, **options)[0]["steps"]
+    assert [s["frame_index"] for s in steps if "actions" in s] == expected
+    assert steps[0]["source"] == "autonomous"
+    assert all(not s["instruction"] for s in steps if s.get("actions") and s["frame_index"] != 6)
+
+
+@pytest.mark.parametrize(
+    "label, error",
+    [
+        (dict(source="unknown", answer="OK"), "source"),
+        (dict(replay_action="false", answer="OK"), "boolean"),
+        (dict(replay_action=True), "replay_action"),
+        (dict(replay_action=False, reasoning="Wait", actions=[1] * 5), "conflicts"),
+    ],
+)
+def test_invalid_replay(tmp_path, label, error):
+    write_labels(tmp_path, [dict(frame_index=0, **label)])
+    with pytest.raises(ValueError, match=error):
+        read_rows(ROOT, ROOT, trajectory_root=tmp_path)

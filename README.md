@@ -130,21 +130,74 @@ The [runnable synthetic dataset](examples/training/lerobot_v3) contains two epis
 
 Keep all actions in the LeRobot `action` column. Omit both `raw_actions` and `actions` from the annotations. With `--action-input raw`, the loader builds the unnormalized chunks in memory and encodes them with the checkpoint's frozen FSQ codec.
 
+##### Automatic replay for SFT and GRPO
+
+The [red cup example](examples/training/lerobot_v3_cup) includes 301 synthetic frames at 30 Hz, three MP4 streams, metadata, states and actions. Its complete [trajectory.jsonl](examples/training/lerobot_v3_cup/episode_000000/trajectory.jsonl) is below. The task in Parquet is “将桌面右侧的红色杯子放入收纳盒。”
+
+```jsonl
+{"frame_index":0,"reasoning":"<think>目标是桌面右侧的红色杯子。</think>","answer":"我会使用右手抓取杯子。"}
+{"frame_index":90,"answer":"我会闭合右侧夹爪。"}
+{"frame_index":120,"reasoning":"<think>杯子已经稳定夹持。</think>","answer":"我会慢慢提起杯子。"}
+{"frame_index":180,"instruction":"你现在在做什么？","answer":"我正在搬运杯子。"}
+{"frame_index":240,"answer":"我会将杯子放入收纳盒。"}
+{"frame_index":300,"done":true}
+```
+
+| Frames | Inferred source | Default supervision |
+| --- | --- | --- |
+| 0, 120 | `autonomous` | Reasoning and answer in one text turn, then an action on the same images and state |
+| 90, 240 | `autonomous` | Empty think block and narration, then a separate action on the same capture |
+| 180 | `user_chat` | Answer the new question once, resume at the next sampled observation |
+| 300 | No text decision | Task completion only |
+
+Merge these fields into any of the four A100 training presets. With this stride the example produces 15 decisions, including five ordinary actions at frames 30, 60, 150, 210 and 270. This sparse setting is for checking the example. The default stride for 30 Hz absolute targets is 5.
+
+```json
+{
+  "data": "examples/training/lerobot_v3_cup",
+  "lerobot_stride": 30,
+  "action_input": "raw",
+  "image_max_pixels": 65536,
+  "max_length": 6144,
+  "replay_policy": "auto",
+  "replay_autonomous_text": true,
+  "replay_user_reply": false
+}
+```
+
+For native text annotations, a nonblank `instruction` implies `user_chat`. Otherwise the source is `autonomous`. The initial task does not count. A change from the native task table without an explicit instruction becomes `task_prompt`. These are labeling defaults. Prefer recorded replay information when available.
+
+- In `auto`, `autonomous` and `task_prompt` use `replay_autonomous_text`. Both `user_chat` and `user_instruction` use `replay_user_reply`. An explicit `source` replaces the inference and stays out of the prompt.
+- `always` and `never` override both switches for eligible text. CLI flags such as `--replay-policy never`, `--no-replay-autonomous-text` and `--replay-user-reply` override JSON.
+- A per-frame boolean `replay_action` wins over policy. Direct replies (`enable_thinking: false`) and `text_only: true` cannot request replay. Ordinary actions and completion are unaffected. No action is fabricated in `sidecar` mode.
+
+Alternative annotations for three frames, showing source and replay overrides
+
+```jsonl
+{"frame_index":90,"instruction":"现在闭爪。","source":"task_prompt","answer":"开始闭爪。"}
+{"frame_index":120,"answer":"请确认抓取位置。","replay_action":false}
+{"frame_index":180,"instruction":"请继续。","answer":"继续搬运。","replay_action":true}
+```
+
+**Migration** — Previously, an unprompted `answer` suppressed automatic action sampling. For a final confirmation or a pause, set `replay_action: false` if no action follows on that capture. A requested replay needs a complete action window or an explicit action block. A conflicting text-only setting and explicit action raise an error.
+
+##### Shared-file gripper examples
+
 Complete [episode 0 annotations](examples/training/lerobot_v3/episode_000000/trajectory.jsonl) for “Close the right gripper and confirm.”
 
 ```jsonl
-{"frame_index":0,"reasoning":"<think>Only the right gripper should close.</think>","answer":"I will close the right gripper.","replay_action":true}
-{"frame_index":10,"reasoning":"<think>The right gripper is closed.</think>","answer":"The right gripper is closed."}
+{"frame_index":0,"reasoning":"<think>Only the right gripper should close.</think>","answer":"I will close the right gripper."}
+{"frame_index":10,"reasoning":"<think>The right gripper is closed.</think>","answer":"The right gripper is closed.","replay_action":false}
 {"frame_index":15,"done":true}
 ```
 
-Frame 0 gives **two assistant turns**. The policy reasons and announces the next move in a single text turn. The annotation sets `replay_action: true`. The simulator replays the same three images and state without repeating the instruction. A new assistant turn emits five action tokens derived from frames 5–9. Frame 5 uses targets from frames 10–14 without a text turn. Frame 10 includes the requested confirmation and frame 15 ends the task.
+Frame 0 gives **two assistant turns**. The policy reasons and announces the next move in a single text turn. The missing `instruction` selects autonomous replay. The simulator replays the same three images and state without repeating the instruction. A new assistant turn emits five action tokens derived from frames 5–9. Frame 5 uses targets from frames 10–14 without a text turn. Frame 10 explicitly suppresses replay for the requested confirmation and frame 15 ends the task.
 
 Complete [episode 1 annotations](examples/training/lerobot_v3/episode_000001/trajectory.jsonl) for “Close the left gripper and confirm.” At frame 5 an empty think block precedes public narration and a replay. At frame 10 the operator explicitly disables thinking for a separate question.
 
 ```jsonl
 {"frame_index":0,"reasoning":"<think>Only the left gripper should close.</think>"}
-{"frame_index":5,"answer":"I will keep closing the left gripper.","replay_action":true}
+{"frame_index":5,"answer":"I will keep closing the left gripper."}
 {"frame_index":10,"instruction":"Is the left gripper closed?","enable_thinking":false,"answer":"The left gripper is closed."}
 {"frame_index":15,"done":true}
 ```
@@ -158,8 +211,8 @@ The [Ora Space](https://huggingface.co/spaces/Amazon-FAR/Ora) demonstrates inter
 | Routine reach, transport or steady grip | No row needed at a sampled frame | Five action codes |
 | Planning, a changed goal, contact, a missed grasp or recovery that changes the next move | `reasoning` | Text ends, same observation is replayed, separate action turn |
 | Only a judgment was recorded, with no immediate action | `reasoning`, `text_only: true` | Text ends without sampling a native action |
-| Autonomous narration of a grasp, handover, placement or recovery followed by action on the same capture | `answer`, optional `reasoning`, `replay_action: true` | Text with public narration, then a new action turn on the same capture |
-| User question, clarification request or requested confirmation | `reasoning` and `answer` | One text turn with an audible reply |
+| Autonomous narration of a grasp, handover, placement or recovery followed by action on the same capture | `answer`, optional `reasoning` | Text with public narration, then a new action turn on the same capture |
+| User question, clarification request or requested confirmation | `instruction` and `answer`, optional `reasoning` | One text turn with an audible reply |
 | Reply without a recorded rationale | `answer` | Empty think block then reply. Set `enable_thinking: false` only for an explicit direct chat request to prefill that block. |
 | Verified terminal state | `done: true` alone | Task-done token |
 
@@ -200,8 +253,8 @@ A compact example uses text observations to illustrate a mid-task instruction ch
 | `state_bins` | 20 integers in 0–255, after applying the checkpoint's state normalization and binning. |
 | `observation`, `instruction` | Current observation text and newly received user input. Supply at least one of images, state, observation or instruction per step. |
 | `reasoning` | A short judgment, plain or wrapped in `<think>…</think>`. A standalone reasoning turn may end without a reply. |
-| `answer` | Public text after `</think>`, including unprompted narration. By default this is a text-only record. |
-| `replay_action` | Set to `true` with `answer` when the next action reuses the capture. Native mode samples the action from Parquet. Single-file data requires a matching action block. Incompatible with `text_only` and `enable_thinking: false`. |
+| `answer` | Public text after `</think>`, including unprompted narration. Native LeRobot input uses the replay policy above. |
+| `replay_action` | Set to `true` with `answer` or `reasoning` when the next action reuses the capture. Native mode samples the action from Parquet. Single-file data requires a matching action block. Incompatible with `text_only` and `enable_thinking: false`. |
 | `raw_actions` | Five rows of 20 physical values each. Supply unnormalized, observation-relative end-effector actions. The loader normalizes and encodes them with the frozen Ora FSQ codec. |
 | `actions` | Five precomputed local codes in 0–4095 for the same codec. Omit vocabulary offsets and delimiters. |
 | `done` | Set to `true` only on the final step of a completed task. |
