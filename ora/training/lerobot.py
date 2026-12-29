@@ -1,0 +1,157 @@
+"""Native local LeRobot v3 Parquet/MP4 reader with frame-aligned Ora annotations."""
+
+import json
+from functools import lru_cache
+
+from .directories import CAMERA_NAMES, CAMERAS, _records, _state_encoder
+from .export_lerobot import relative_chunk
+
+DEFAULT_KEYS = tuple(f"observation.images.{name}" for name in CAMERAS)
+LABELS = {"frame_index", "instruction", "reasoning", "answer", "actions", "raw_actions", "done", "loss"}
+
+
+def _path(root, template, meta, prefix, key=None):
+    relative = template.format(
+        chunk_index=meta[f"{prefix}/chunk_index"], file_index=meta[f"{prefix}/file_index"], video_key=key
+    )
+    path = (root / relative).resolve(strict=True)
+    return str(path.relative_to(root.resolve()))
+
+
+def _sources(root, info, meta, keys, shard):
+    for name, key in zip(CAMERA_NAMES, keys, strict=True):
+        dtype = info["features"][key]["dtype"]
+        if dtype == "video":
+            prefix = f"videos/{key}"
+            path = _path(root, info["video_path"], meta, prefix, key)
+            yield name, (path, meta[f"{prefix}/from_timestamp"], meta[f"{prefix}/to_timestamp"])
+        elif dtype == "image":
+            yield name, (shard, key)
+        else:
+            raise ValueError(f"Unsupported camera type for {key}: {dtype}")
+
+
+def _images(sources, timestamp, offset, fps):
+    images = {}
+    for camera, source in sources.items():
+        if len(source) == 2:
+            path, column = source
+            images[camera] = dict(path=path, column=column, row=offset)
+        else:
+            path, start, end = source
+            seconds = start + timestamp
+            if not start <= seconds < end:
+                raise ValueError(f"{path}: timestamp {seconds} outside episode")
+            images[camera] = dict(path=path, seconds=seconds, fps=fps)
+    return images
+
+
+def _decisions(frames, labels, mode, stride):
+    """Include every annotated frame even when it is off the regular action grid."""
+    size = len(frames)
+    if any(index >= size for index in labels):
+        raise ValueError("trajectory frame_index is outside the episode")
+    for index, frame in enumerate(frames):
+        if index not in labels and (mode == "sidecar" or index % stride):
+            continue
+        step = labels.get(index, {"frame_index": index}).copy()
+        if extra := step.keys() - LABELS:
+            raise ValueError(f"Unexpected annotation fields at frame {index}: {sorted(extra)}")
+        if not (step.get("done") or step.get("answer") or "actions" in step or "raw_actions" in step):
+            if mode == "absolute-eef":
+                if index + 10 > size:
+                    if index in labels:
+                        raise ValueError(f"Frame {index} has no complete action window. Supply an explicit target")
+                    continue
+                goals = [f["action"] for f in frames[index + 5 : index + 10]]
+                step["raw_actions"] = relative_chunk(frame["observation.state"], goals)
+            elif mode == "raw":
+                step["raw_actions"] = frame["action"]
+            elif mode == "codes":
+                step["actions"] = frame["action"]
+            else:
+                raise ValueError(f"Missing output at sidecar frame {index}")
+        yield index, step
+        if step.get("done"):
+            if any(i > index for i in labels):
+                raise ValueError("Annotations after done are not allowed")
+            break
+
+
+def native_records(root, model_dir, *, trajectory_root=None, action_format="auto", stride=None, camera_keys=None):
+    import pyarrow.parquet as pq
+
+    info = json.loads((root / "meta/info.json").read_text())
+    if info["codebase_version"] != "v3.0":
+        raise ValueError("Expected a local LeRobot v3.0 Parquet dataset")
+    features = info["features"]
+    keys = camera_keys or DEFAULT_KEYS
+    if len(keys) != 3 or len(set(keys)) != 3 or not set(keys) <= features.keys():
+        raise ValueError("Set lerobot_camera_keys to three camera columns in head, left wrist, right wrist order")
+    shape = tuple(features.get("action", {}).get("shape", []))
+    layouts = {(20,): "absolute-eef", (5, 20): "raw", (5,): "codes"}
+    if action_format == "auto":
+        action_format = layouts.get(shape, "sidecar")
+    if action_format != "sidecar" and action_format != layouts.get(shape):
+        raise ValueError(f"Action shape {shape} does not match {action_format}")
+    if action_format == "absolute-eef" and info["fps"] != 30:
+        raise ValueError("absolute-eef expects 30 Hz. Use sidecar for explicitly annotated chunks")
+    if stride is None:
+        stride = 5 if action_format == "absolute-eef" else 1
+    if stride < 1:
+        raise ValueError("lerobot_stride must be positive")
+    tasks = {}
+    for task in pq.read_table(root / "meta/tasks.parquet").to_pylist():
+        tasks[task["task_index"]] = task.get("task", task.get("__index_level_0__"))
+    encode = _state_encoder(model_dir)
+
+    @lru_cache(maxsize=1)
+    def read_shard(path):
+        columns = ["episode_index", "frame_index", "index", "timestamp", "task_index", "observation.state"]
+        if action_format != "sidecar":
+            columns.append("action")
+        return pq.read_table(root / path, columns=columns, memory_map=True)
+
+    seen = set()
+    for file in sorted((root / "meta/episodes").rglob("*.parquet")):
+        parquet = pq.ParquetFile(file)
+        columns = [name for name in parquet.schema_arrow.names if not name.startswith("stats/")]
+        for meta in parquet.read(columns=columns).to_pylist():
+            ep = meta["episode_index"]
+            if ep in seen:
+                raise ValueError(f"Duplicate episode {ep}")
+            seen.add(ep)
+            name = f"episode_{ep:06d}"
+            sidecar = (trajectory_root or root) / name / "trajectory.jsonl"
+            labels = dict(_records(sidecar, ep))
+            path = _path(root, info["data_path"], meta, "data")
+            shard = read_shard(path)
+            start, end = meta["dataset_from_index"], meta["dataset_to_index"]
+            offset = start - shard["index"][0].as_py()
+            if offset < 0 or end <= start or end - start != meta["length"] or offset + end - start > len(shard):
+                raise ValueError(f"{name}: invalid Parquet episode bounds")
+            frames = shard.slice(offset, end - start).to_pylist()
+            for i, frame in enumerate(frames):
+                if (frame["episode_index"], frame["frame_index"], frame["index"]) != (ep, i, start + i):
+                    raise ValueError(f"{name}: mismatched Parquet indexes at frame {i}")
+            sources = dict(_sources(root, info, meta, keys, path))
+            steps = []
+            task = previous = tasks[frames[0]["task_index"]]
+            try:
+                for i, step in _decisions(frames, labels, action_format, stride):
+                    frame = frames[i]
+                    current = tasks[frame["task_index"]]
+                    if current != previous:
+                        step.setdefault("instruction", current)
+                        previous = current
+                    state = frame["observation.state"]
+                    if len(state) != 20:
+                        raise ValueError("Expected 20D absolute EEF observation.state")
+                    step["state_bins"] = encode(state)
+                    step["images"] = _images(sources, frame["timestamp"], offset + i, info["fps"])
+                    steps.append(step)
+            except ValueError as exc:
+                raise ValueError(f"{sidecar}: {exc}") from exc
+            yield name, dict(task=task, episode_id=name, steps=steps)
+    if len(seen) != info["total_episodes"]:
+        raise ValueError("LeRobot episode metadata is incomplete")

@@ -1,6 +1,6 @@
 # Ora 多卡训练
 
-使用 Hugging Face 格式的 Ora-BF16 策略。SFT 和 GRPO 共用一份按时间排列的任务轨迹。一个任务只写一行，任务开始时给出目标，后续逐步追加相机帧、机器人状态、新指令和模型决策。请勿传入 FP8、NVFP4 或 DFlash2 权重。
+使用 Hugging Face 格式的 Ora-BF16 策略。SFT 和 GRPO 共用一份按时间排列的任务轨迹。每条任务独立累积上下文，任务开始时给出目标，后续逐步追加相机帧、机器人状态、新指令和模型决策。请勿传入 FP8、NVFP4 或 DFlash2 权重。
 
 ## 准备环境
 
@@ -20,6 +20,78 @@ export DATA=/data/train.jsonl
 ## 按任务准备训练数据
 
 SFT 和 GRPO 都能直接把配置项 `data` 或命令行参数 `--data` 指向整个数据集目录、单个任务目录或已有的 JSONL 文件。训练集与验证集按任务拆分，避免相同任务的不同前缀分别进入训练集和验证集。
+
+### LeRobot v3.0
+
+将 `data` 指向含 `meta/info.json` 的[原生数据集根目录](https://huggingface.co/docs/lerobot/en/lerobot-dataset-v3)。SFT 和 GRPO 都直接读 Parquet 和共享 MP4，也支持 Parquet 内嵌图像。训练依赖已包含 PyArrow 和 PyAV，无需安装 LeRobot 或生成 JPG、`frames.jsonl`、量化文件。另加的 `trajectory.jsonl` 是 Ora 标注文件。
+
+[完整可运行样例](../examples/training/lerobot_v3)由 LeRobot 0.4.4 生成，包含两条 30 Hz 合成轨迹，每条 16 帧，图像为测试色块。两条轨迹共享一个数据分片和三路视频。请仅用于检查训练流程。
+
+| 样例中的路径 | 含义 |
+| --- | --- |
+| `meta/info.json`、`meta/stats.json` | LeRobot 的特征、帧率、文件路径格式及统计。训练归一化使用 Ora 检查点的统计。 |
+| `meta/tasks.parquet`、`meta/episodes/chunk-000/file-000.parquet` | 任务文本、各 episode 的索引范围、分片编号和视频起止时间 |
+| `data/chunk-000/file-000.parquet` | `index`、`episode_index`、`frame_index`、`timestamp`、`task_index`、`observation.state` 和 `action` |
+| `videos/observation.images.head/chunk-000/file-000.mp4` | 头部相机。左右腕对应 `observation.images.left_wrist` 和 `observation.images.right_wrist`。 |
+| [episode_000000/trajectory.jsonl](../examples/training/lerobot_v3/episode_000000/trajectory.jsonl) | 关闭右夹爪并确认，首帧显式指定动作 |
+| [episode_000001/trajectory.jsonl](../examples/training/lerobot_v3/episode_000001/trajectory.jsonl) | 关闭左夹爪并确认，第 5 帧只标推理，动作来自 Parquet |
+
+每个 episode 提供一个标注文件。原始数据只读时，可设 `--trajectory-root /data/labels`，文件放在 `/data/labels/episode_000000/trajectory.jsonl` 等位置。任务文本按 `task_index` 查表，选中帧的任务发生变化时追加指令。临时改令可在该帧写 `instruction`。每行按任务内从 0 开始的 `frame_index` 严格递增，可跳号。可选的 `episode_index` 必须与目录一致。共享 MP4 按该 episode 在视频中的起始时间加本帧 `timestamp` 定位，图像在构造训练样本时解码。
+
+第一条任务的完整标注如下，每个 JSON 对象占一行。
+
+```jsonl
+{"frame_index":0,"reasoning":"<think>Only the right gripper should close.</think>","raw_actions":[[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0.1],[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0.3],[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0.5],[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0.8],[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,1]]}
+{"frame_index":10,"reasoning":"<think>The right gripper is closed.</think>","answer":"The right gripper is closed."}
+{"frame_index":15,"done":true}
+```
+
+| 帧 | 训练目标 |
+| --- | --- |
+| 0 | 推理后直接输出显式 `raw_actions`。五行中的右夹爪闭合量从 0.1 增至 1。 |
+| 5 | 没有标注行，使用原生 `action` 第 10 至 14 帧构造动作块。 |
+| 10 | 观察到夹爪闭合，推理后直接回复 `answer`，该轮不再附加动作。 |
+| 15 | 单独输出任务完成标记。不能在此之后继续标注。 |
+
+推荐写 `<think>判断</think>`。加载器也接受纯文本或重复起始标签 `<think>判断<think>`，由模板统一渲染一对标签。推理与回复或动作在同一条助手消息中。只有当本帧能从原生数据生成动作时，才可只标推理。普通采样点无需逐行标注。纯动作任务可保留空标注文件，前提是能生成有效动作。标注帧即使不在采样点上也会保留，`loss: false` 可将该帧仅用作历史。
+
+在四套 A100 配置中均可添加或修改以下字段。默认按头部、左腕、右腕顺序读取三路图像。若数据集的列名不同，按此顺序修改 `lerobot_camera_keys`。路径相对于启动目录。
+
+```json
+{
+  "data": "examples/training/lerobot_v3",
+  "lerobot_camera_keys": ["observation.images.head", "observation.images.left_wrist", "observation.images.right_wrist"],
+  "lerobot_action_format": "absolute-eef",
+  "lerobot_stride": 5,
+  "action_input": "raw",
+  "image_max_pixels": 65536
+}
+```
+
+所有模式都需要符合 Ora 约定的 20 维双臂绝对末端实测状态 `observation.state`。每臂依次为 XYZ、Rot6D、夹爪绝对闭合量，先左后右。请核对物理含义，加载器无法根据维度区分末端位姿和关节角。
+
+| `lerobot_action_format` | 原生 `action` | 默认采样 |
+| --- | --- | --- |
+| `absolute-eef` | 30 Hz 的 20 维绝对末端目标，以观测 `t` 为锚点取同一任务内 `t+5` 至 `t+9`，转换为 5×20 的相对 `raw_actions` | 每 5 帧 |
+| `raw` | 已按上述约定计算的 5×20 未归一化相对动作块 | 每帧 |
+| `codes` | 5 个本地动作码，可配合 `action_input: "codes"` 和 `backbone_only: true` | 每帧 |
+| `sidecar` | 忽略原生动作列，每个标注帧显式提供 `raw_actions`、`actions`、推理加回复或 `done` | 仅标注帧 |
+| `auto`（默认） | 按上述三种形状匹配，其他形状或没有动作列时采用 `sidecar` | 随所选模式 |
+
+显式标注优先于原生动作列。每步只能选择一种输出。改变 `lerobot_stride` 只改变采样间隔，动作预测窗口固定。未标注的尾帧如果缺少完整动作窗口会跳过，已标注的尾帧必须补齐输出。不会跨任务取动作或复制末帧填充。长任务需根据实际上下文长度调整采样间隔、图像像素和 `max_length`，超长会报错。原始动作在加载时用冻结的 FSQ 编码，详见[动作坐标与归一化](#原始动作与量化动作)。
+
+以下命令用同一份原生数据做两步 SFT，合并适配器后做两步离线 GRPO。全量训练可选用对应的 `*_full_a100_80g.json`，直接把 SFT 的 `final` 作为 GRPO 基座，跳过适配器合并。
+
+```bash
+DATA=examples/training/lerobot_v3
+args=(--data "$DATA" --lerobot-action-format absolute-eef --lerobot-stride 5 --action-input raw --image-max-pixels 65536)
+bash scripts/train_ora.sh --config configs/training/sft_lora_a100_80g.json \
+    --model "$MODEL" "${args[@]}" --output outputs/v3-sft --max-steps 2
+python -m ora.training merge --model "$MODEL" --adapter outputs/v3-sft/final --output outputs/v3-merged
+bash scripts/train_ora.sh --config configs/training/grpo_lora_a100_80g.json \
+    --model outputs/v3-merged "${args[@]}" --output outputs/v3-grpo --max-steps 2
+python -m ora.training merge --model outputs/v3-merged --adapter outputs/v3-grpo/final --output outputs/v3-policy
+```
 
 ### 三路相机目录
 
@@ -70,9 +142,9 @@ bash scripts/train_ora.sh --config configs/training/grpo_lora_a100_80g.json \
 
 这两条命令独立检查两种训练入口。连续训练时，请按下文流程把 GRPO 的 `--model` 指向 SFT 合并后的模型。每个决策都会增加三张图片，长任务请根据实际长度调整 `max_length`，超过上限会报错。
 
-### LeRobot v3.0
+### 可选导出为可编辑目录
 
-[原生 LeRobot v3.0](https://huggingface.co/docs/lerobot/en/lerobot-dataset-v3) 通过元数据管理共享 Parquet 和视频文件中的任务边界。已有上面的目录可直接训练。原生数据集先用 [export_lerobot](../ora/training/export_lerobot.py) 导出到新目录。导出工具调用官方 `LeRobotDataset`，读取本地数据集。LeRobot 和训练环境的 PyTorch 版本要求不同，请使用独立环境。以下命令在仓库根目录执行。
+如需逐帧编辑 JPEG，可用 [export_lerobot](../ora/training/export_lerobot.py) 导出到新目录。仅此工具使用官方 `LeRobotDataset`。LeRobot 和训练环境的 PyTorch 版本要求不同，导出时请使用独立环境。以下命令在仓库根目录执行。
 
 ```bash
 uv venv .venv-export --python 3.12
@@ -121,10 +193,10 @@ HF_HUB_OFFLINE=1 .venv-export/bin/python -m ora.training.export_lerobot \
 
 每次观测对应一条助手消息。允许四种组合，分别是推理后回复、推理后执行动作、直接执行动作和 `done: true`。动作可以用 `raw_actions` 或 `actions` 表示。推理结束后，模型在同一轮选择回复或动作。除模板换行外，中间没有结束符、新观测或新的助手消息头。
 
-旧版只有 `reasoning` 的步骤会报错。请根据日志补齐同一轮的回复或动作。如果下一步动作依赖新观测，不能直接将它移到前一步。当前[TRT 推理路由](../ora/inference/trtllm/turn_protocol.py)按首个 token 分流，尚不支持执行推理后同轮生成的动作。
+单文件轨迹中只有 `reasoning` 的步骤会报错。请根据日志补齐同一轮的回复或动作。如果下一步动作依赖新观测，不能直接将它移到前一步。当前[TRT 推理路由](../ora/inference/trtllm/turn_protocol.py)按首个 token 分流，尚不支持执行推理后同轮生成的动作。
 
 - 在任务开始、夹爪闭合、子任务切换、用户干预或异常恢复等关键节点，用 `reasoning` 写简短判断。在同一步骤里写入回复 `answer` 或动作块（`raw_actions` 或 `actions`）。模板自动添加 `<think>` 和 `</think>`。
-- 普通执行步骤直接写动作块，省略 `reasoning`。加载器不处理视频。
+- 普通执行步骤直接写动作块，省略 `reasoning`。
 - 确认任务完成时在最后一步写 `"done": true`，对应 `<|robot_task_done|>`。未完成的轨迹可以不标结束。
 - 某步只作为历史时，保留其决策并加 `"loss": false`。它仍会影响后续决策。每条轨迹至少有一个参与训练的决策。
 

@@ -2,3 +2,5 @@ trl==0.29.1
 peft==0.19.1
 accelerate==1.16.0
 requests>=2.32
+pyarrow>=17
+av>=15.1,<16

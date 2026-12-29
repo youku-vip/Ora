@@ -1,0 +1,158 @@
+"""Native LeRobot v3 data and sparse Ora annotations, without the LeRobot runtime."""
+
+import json
+from io import BytesIO
+from pathlib import Path
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from ora.training import actions, lerobot
+from ora.training.config import parse_args
+from ora.training.data import read_rows
+from ora.training.episodes import messages
+from ora.training.media import load_images
+
+pa = pytest.importorskip("pyarrow")
+pq = pytest.importorskip("pyarrow.parquet")
+pytestmark = pytest.mark.cpu
+ROOT = Path(__file__).resolve().parents[2] / "examples/training/lerobot_v3"
+
+
+@pytest.fixture(autouse=True)
+def fake_checkpoint(monkeypatch):
+    monkeypatch.setattr(lerobot, "_state_encoder", lambda root: lambda state: [int(100 * v) for v in state])
+
+    class Codec:
+        def encode_batch(self, values):
+            return np.rint(100 * values[:, :, 19]).astype(int).tolist()
+
+    stats = dict(q01=[-1.0] * 20, q99=[1.0] * 20, offset=[0.0] * 20, gripper_mask=[0] * 9 + [1] + [0] * 9 + [1])
+    monkeypatch.setattr(actions, "load_action_codec", lambda root: (Codec(), "quantile_regularize", stats))
+
+
+def write_labels(root, labels):
+    for i in range(2):
+        folder = root / f"episode_{i:06d}"
+        folder.mkdir(exist_ok=True)
+        (folder / "trajectory.jsonl").write_text("".join(json.dumps(row) + "\n" for row in labels))
+
+
+def test_shared_video_and_parquet():
+    pytest.importorskip("av")
+    rows = read_rows(ROOT, ROOT, "raw")
+    assert len(rows) == 2
+    for ep, row in enumerate(rows):
+        hand = ["right", "left"][ep]
+        assert row["task"] == f"Close the {hand} gripper and confirm."
+        steps = row["steps"]
+        assert [s["frame_index"] for s in steps] == [0, 5, 10, 15]
+        assert steps[0]["actions"] == ([10, 30, 50, 80, 100] if not ep else [0] * 5)
+        assert steps[1]["actions"] == [100 if not ep else 0] * 5
+        assert steps[2]["state_bins"][19 - 10 * ep] == 100
+        assert steps[2]["answer"] == f"The {hand} gripper is closed."
+        assert "actions" not in steps[2] and steps[3]["done"]
+        turns, images = messages(row, ROOT, predict=2)
+        assert len(turns) == 5 and len(images) == 9
+        assert turns[1]["reasoning_content"] == f"Only the {hand} gripper should close."
+        assert ("reasoning_content" in turns[3]) == bool(ep)
+        assert steps[2]["answer"] not in str(turns)
+        for i, image in enumerate(images):
+            rgb = np.asarray(image).mean(axis=(0, 1))
+            assert rgb.argmax() == i % 3
+            assert rgb.mean() == pytest.approx(30 + ep * 85 + (i // 3) * 15 + 65 / 3, abs=3)
+
+
+def test_sparse_labels_override_native_actions(tmp_path):
+    labels = [
+        dict(frame_index=2, reasoning="<think>Close.<think>", actions=[4] * 5),
+        dict(frame_index=5, reasoning="<think>OK.</think>", answer="Closing."),
+        dict(frame_index=7, done=True),
+    ]
+    write_labels(tmp_path, labels)
+    row = read_rows(ROOT, ROOT, trajectory_root=tmp_path, stride=5)[0]
+    assert [s["frame_index"] for s in row["steps"]] == [0, 2, 5, 7]
+    assert row["steps"][1]["reasoning"] == "Close."
+    assert row["steps"][1]["actions"] == [4] * 5
+    assert "actions" not in row["steps"][2]
+    row = read_rows(ROOT, ROOT, "codes", trajectory_root=tmp_path, action_format="sidecar")[0]
+    assert [s["frame_index"] for s in row["steps"]] == [2, 5, 7]
+
+
+@pytest.mark.parametrize(
+    "labels, error",
+    [
+        ([dict(frame_index=1), dict(frame_index=1)], "strictly increasing"),
+        ([dict(frame_index=0, episode_index=1)], "episode_index"),
+        ([dict(frame_index=16)], "outside"),
+        ([dict(frame_index=7, reasoning="Hold.")], "complete action window"),
+        ([dict(frame_index=0, done=True), dict(frame_index=1)], "after done"),
+        ([dict(frame_index=0, reasoning="<think>Hold.")], "control tokens"),
+        ([dict(frame_index=0, reasoning="<think><think>X</think></think>")], "control tokens"),
+    ],
+)
+def test_invalid_annotation(tmp_path, labels, error):
+    write_labels(tmp_path, labels)
+    with pytest.raises(ValueError, match=error):
+        read_rows(ROOT, ROOT, trajectory_root=tmp_path)
+
+
+def test_embedded_images_and_row_groups(tmp_path):
+    frames = []
+    for index in (20, 40, 60):
+        stream = BytesIO()
+        Image.new("RGB", (4, 4), (index, 0, 0)).save(stream, format="PNG")
+        frames.append({"bytes": stream.getvalue(), "path": None})
+    pq.write_table(pa.table({"camera": frames}), tmp_path / "data.parquet", row_group_size=2)
+    images = load_images(tmp_path, [dict(path="data.parquet", column="camera", row=i) for i in (2, 0, 1)])
+    assert [im.getpixel((0, 0))[0] for im in images] == [60, 20, 40]
+
+
+@pytest.mark.parametrize("mode", ["sft", "grpo"])
+def test_native_settings(mode, tmp_path):
+    config = tmp_path / "train.json"
+    config.write_text(
+        json.dumps(
+            dict(
+                mode=mode,
+                model="model",
+                output="out",
+                data=str(ROOT),
+                lerobot_action_format="sidecar",
+                lerobot_stride=5,
+                trajectory_root="annotations",
+                lerobot_camera_keys=["a", "b", "c"],
+            )
+        )
+    )
+    args = parse_args(["--config", str(config), "--lerobot-stride", "3"])
+    assert args.lerobot_action_format == "sidecar" and args.lerobot_stride == 3
+    assert args.trajectory_root == Path("annotations") and args.lerobot_camera_keys == ("a", "b", "c")
+    with pytest.raises(ValueError, match="camera"):
+        read_rows(ROOT, ROOT, camera_keys=args.lerobot_camera_keys)
+    with pytest.raises(ValueError, match="shape"):
+        read_rows(ROOT, ROOT, action_format="codes")
+
+
+@pytest.mark.parametrize("layout", ["codes", "raw"])
+def test_prechunked_parquet(tmp_path, layout):
+    import shutil
+
+    root = tmp_path / "data"
+    shutil.copytree(ROOT, root)
+    info_path = root / "meta/info.json"
+    info = json.loads(info_path.read_text())
+    info["features"]["action"].update(
+        shape=[5] if layout == "codes" else [5, 20], dtype="int64" if layout == "codes" else "float32"
+    )
+    info_path.write_text(json.dumps(info))
+    data_path = root / "data/chunk-000/file-000.parquet"
+    data = pq.read_table(data_path)
+    chunks = [[i] * 5 if layout == "codes" else [[0] * 19 + [i / 100]] * 5 for i in range(len(data))]
+    pq.write_table(data.set_column(data.column_names.index("action"), "action", pa.array(chunks)), data_path)
+    write_labels(root, [dict(frame_index=1, reasoning="<think>Move.</think>")])
+    rows = read_rows(root, ROOT, layout)
+    for ep, row in enumerate(rows):
+        assert [s["actions"] for s in row["steps"]] == [[16 * ep + i] * 5 for i in range(16)]
+        assert row["steps"][1]["reasoning"] == "Move."

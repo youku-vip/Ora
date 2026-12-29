@@ -122,6 +122,24 @@ The launcher uses all visible GPUs by default. Set `CUDA_VISIBLE_DEVICES=0,1,2,3
 
 Both stages accept a JSONL file, a dataset directory or a single episode directory in `data` / `--data`.
 
+#### Native LeRobot v3.0 with per-episode annotations
+
+Point `--data` at the directory containing `meta/info.json`. SFT and GRPO read local Parquet shards, shared MP4 streams or embedded camera images directly. The training requirements include PyArrow and PyAV. No JPEG export, `frames.jsonl` or separate LeRobot installation is needed.
+
+The [runnable synthetic dataset](examples/training/lerobot_v3) contains two episodes in shared files. Each episode adds one Ora annotation file, `episode_{episode_index:06d}/trajectory.jsonl`. To keep the dataset read-only, set `--trajectory-root /path/to/labels` and put the same episode folders there. Use increasing **episode-local** `frame_index` values. The task comes from `meta/tasks.parquet`.
+
+Complete [episode 0 annotations](examples/training/lerobot_v3/episode_000000/trajectory.jsonl) for “Close the right gripper and confirm.”
+
+```jsonl
+{"frame_index":0,"reasoning":"<think>Only the right gripper should close.</think>","raw_actions":[[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0.1],[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0.3],[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0.5],[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0.8],[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,1]]}
+{"frame_index":10,"reasoning":"<think>The right gripper is closed.</think>","answer":"The right gripper is closed."}
+{"frame_index":15,"done":true}
+```
+
+Frame 0 uses the explicit 5×20 chunk. Frame 5 gets its action from Parquet automatically. Frame 10 pairs reasoning with a reply and frame 15 ends the task. [Episode 1](examples/training/lerobot_v3/episode_000001/trajectory.jsonl) shows how to annotate just the reasoning at a frame with a native action. The template emits exactly one `<think>…</think>` pair immediately followed by the reply or action in that same turn.
+
+For both commands below, use `--data examples/training/lerobot_v3 --lerobot-action-format absolute-eef --lerobot-stride 5 --action-input raw --image-max-pixels 65536` in place of the data and image flags. This mode requires 30 Hz, 20D bimanual end-effector states and absolute action targets. It builds actions from frames `t+5` through `t+9` relative to the measured pose at `t`. Annotations between stride positions are always included. See the [native training guide](docs/training.md#lerobot-v30) for camera mapping, pre-chunked actions, code-only labels, and sampling limits.
+
 #### Three-camera episode directories
 
 See the [runnable sample](examples/training/dataset/episode_000001). Each `episode_000001/` contains three camera folders and two JSONL files. The loader joins by local `frame_index`, never by line number.
@@ -134,7 +152,7 @@ See the [runnable sample](examples/training/dataset/episode_000001). Each `episo
 
 The sample reuses the same photo in all views to test loading. To run it, replace `--data examples/training/episodes.jsonl` with `--data examples/training/dataset` in both commands below. Retain `--image-max-pixels 65536`. Every selected step contributes three images to the history.
 
-This is an editable Ora layout. For a local [LeRobotDataset v3.0](https://huggingface.co/docs/lerobot/en/lerobot-dataset-v3) with shared Parquet or video files, use the [exporter](ora/training/export_lerobot.py) in a separate environment. See the [conversion guide](docs/training.md#lerobot-v30) for action conventions and sampling. Review and annotate the exported decisions before training.
+If you need individually editable JPEGs, the [optional exporter](ora/training/export_lerobot.py) creates this layout from a local v3.0 dataset.
 
 #### Single-file episodes
 
@@ -160,7 +178,7 @@ A compact example uses text observations to illustrate a mid-task instruction ch
 
 Each observation has one assistant turn. Use reasoning followed by a reply or action block, an action block alone, or `done: true`. After `</think>` and template whitespace the model emits the reply or the five action codes immediately, with no intervening observation, end token or new assistant header. In the example the first turn reasons and moves, while the third reasons and replies.
 
-Older reasoning-only steps fail validation. Recover the matching output from the same logged turn. Merging an action conditioned on a later frame would leak future information. This training format extends the [TRT turn protocol](ora/inference/trtllm/turn_protocol.py). The existing first-token TRT router does not execute inline actions after reasoning.
+In a standalone episode file, reasoning requires an explicit output. Recover the matching output from the same logged turn. Merging an action conditioned on a later frame would leak future information. This training format extends the [TRT turn protocol](ora/inference/trtllm/turn_protocol.py). The existing first-token TRT router does not execute inline actions after reasoning.
 
 **Gripper closure can prompt reasoning without a new instruction.** In `synthetic-gripper-close`, steps 2 and 5 command closure. At steps 3 and 6 the measured state and scene support different decisions. The first attempt missed the rim, so the same turn includes the retry action. The second shows contact, so the same turn starts lifting. Steps 4 and 7 still show closed fingers but supervise actions. Align each reasoning turn with the observation available when it occurred. Do not infer a successful grasp from a close command or force reasoning on every closed frame.
 

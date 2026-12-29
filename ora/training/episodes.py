@@ -3,16 +3,18 @@
 from pathlib import Path
 
 import torch
-from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ora.models.qwen3_vl_action.action_content import ROBOT_TASK_DONE_TOKEN, action_token_str
+
+from .media import EmbeddedFrame, VideoFrame, load_images
 
 
 class Step(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
 
-    images: dict[str, str] = Field(default_factory=dict)
+    frame_index: int | None = Field(default=None, ge=0)
+    images: dict[str, str | VideoFrame | EmbeddedFrame] = Field(default_factory=dict)
     state_bins: list[int] | None = None
     observation: str = ""
     instruction: str = ""
@@ -24,6 +26,13 @@ class Step(BaseModel):
 
     @model_validator(mode="after")
     def check_step(self):
+        # The chat template adds one canonical pair. Normalize annotated spans
+        # before Episode checks for embedded or unmatched control tokens.
+        if self.reasoning and self.reasoning.startswith("<think>"):
+            for end in ("</think>", "<think>"):
+                if self.reasoning.endswith(end):
+                    self.reasoning = self.reasoning[len("<think>") : -len(end)].strip()
+                    break
         if self.reasoning is not None:
             if not self.reasoning or self.done or bool(self.answer) == (self.actions is not None):
                 raise ValueError("Supply nonempty reasoning with exactly one of answer or actions in the same step")
@@ -69,8 +78,7 @@ def messages(row, root: Path, *, predict=None):
         content = []
         for name, path in step.get("images", {}).items():
             content.extend([{"type": "text", "text": f"{name}: "}, {"type": "image"}])
-            with Image.open(root / path) as img:
-                images.append(img.convert("RGB"))
+            images.append(path)
         if step.get("state_bins") is not None:
             bins = " ".join(f"{i:03d}" for i in step["state_bins"])
             content.append({"type": "text", "text": f"State: {bins};"})
@@ -89,7 +97,7 @@ def messages(row, root: Path, *, predict=None):
             else:
                 reply = {"is_action_turn": True, "content": value}
         turns.append({"role": "assistant", **reply})
-    return turns, images
+    return turns, load_images(root, images)
 
 
 def validate_codes(row, encoder):

@@ -83,8 +83,6 @@ def _state_encoder(model_dir):
 
 
 def directory_records(root: Path, model_dir):
-    if (root / "meta/info.json").exists():
-        raise ValueError("Export native LeRobot v3 data first with python -m ora.training.export_lerobot")
     folders = [root] if (root / "frames.jsonl").is_file() else sorted(p for p in root.glob("episode_*") if p.is_dir())
     if not folders:
         raise ValueError(f"{root}: expected episode_NNNNNN directories")

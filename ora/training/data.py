@@ -15,17 +15,21 @@ from .episodes import Episode, episode_batch, messages, validate_codes
 TEMPLATE = (Path(__file__).parents[1] / "models/qwen3_5/chat_templates/qwen3_5.jinja").read_text()
 
 
-def _records(path, model_dir):
-    if path.is_dir():
+def _records(path, model_dir, native_options):
+    if (path / "meta/info.json").is_file():
+        from .lerobot import native_records
+
+        yield from native_records(path, model_dir, **native_options)
+    elif path.is_dir():
         yield from directory_records(path, model_dir)
     else:
         with path.open(encoding="utf-8") as stream:
             yield from ((n, json.loads(line)) for n, line in enumerate(stream, 1) if line.strip())
 
 
-def read_rows(path, model_dir=None, action_input="auto"):
+def read_rows(path, model_dir=None, action_input="auto", **native_options):
     rows = []
-    records = _records(path, model_dir)
+    records = _records(path, model_dir, native_options)
     for n, row in prepare_actions(records, model_dir, action_input):
         if "steps" in row:
             try:

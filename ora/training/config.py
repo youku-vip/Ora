@@ -16,6 +16,10 @@ class TrainingConfig(BaseModel):
     output: Path
     data: Path | None = None
     adapter: Path | None = None
+    trajectory_root: Path | None = None
+    lerobot_camera_keys: tuple[str, str, str] | None = None
+    lerobot_action_format: Literal["auto", "absolute-eef", "raw", "codes", "sidecar"] = "auto"
+    lerobot_stride: PositiveInt | None = None
     action_input: Literal["auto", "raw", "codes"] = "auto"
     backbone_only: bool = False
     use_lora: bool | None = None
@@ -76,6 +80,10 @@ def parse_args(argv=None):
         parser.add_argument(f"--{name}", type=int)
     for name in ("lr", "epochs", "warmup-ratio", "max-grad-norm", "weight-decay"):
         parser.add_argument(f"--{name}", type=float)
+    parser.add_argument("--trajectory-root")
+    parser.add_argument("--lerobot-camera-keys", nargs=3)
+    parser.add_argument("--lerobot-action-format", choices=["auto", "absolute-eef", "raw", "codes", "sidecar"])
+    parser.add_argument("--lerobot-stride", type=int)
     parser.add_argument("--action-input", choices=["auto", "raw", "codes"])
     for name in ("backbone-only", "cpu-offload", "bf16", "gradient-checkpointing", "use-lora"):
         parser.add_argument(f"--{name}", action=argparse.BooleanOptionalAction)
