@@ -9,33 +9,41 @@ from PIL import Image
 from ora.models.qwen3_vl_action.action_content import tokenizer_action_vocab_layout
 
 from .actions import prepare_actions
+from .directories import directory_records
 from .episodes import Episode, episode_batch, messages, validate_codes
 
 TEMPLATE = (Path(__file__).parents[1] / "models/qwen3_5/chat_templates/qwen3_5.jinja").read_text()
 
 
+def _records(path, model_dir):
+    if path.is_dir():
+        yield from directory_records(path, model_dir)
+    else:
+        with path.open(encoding="utf-8") as stream:
+            yield from ((n, json.loads(line)) for n, line in enumerate(stream, 1) if line.strip())
+
+
 def read_rows(path, model_dir=None, action_input="auto"):
     rows = []
-    with path.open() as stream:
-        records = ((n, json.loads(line)) for n, line in enumerate(stream, 1) if line.strip())
-        for n, row in prepare_actions(records, model_dir, action_input):
-            if "steps" in row:
-                try:
-                    rows.append(Episode.model_validate(row).model_dump(exclude_none=True))
-                except ValueError as exc:
-                    raise ValueError(f"{path}:{n}: {exc}") from exc
-                continue
-            answer = row.get("answer")
-            actions = row.get("actions")
-            if not isinstance(row.get("prompt"), str) or not row["prompt"].strip():
-                raise ValueError(f"{path}:{n}: expected a prompt")
-            if (answer is None) == (actions is None):
-                raise ValueError(f"{path}:{n}: supply either answer or actions")
-            if answer is not None and (not isinstance(answer, str) or not answer.strip()):
-                raise ValueError(f"{path}:{n}: empty answer")
-            if not isinstance(row.get("images", []), list):
-                raise ValueError(f"{path}:{n}: images must be a list")
-            rows.append(row)
+    records = _records(path, model_dir)
+    for n, row in prepare_actions(records, model_dir, action_input):
+        if "steps" in row:
+            try:
+                rows.append(Episode.model_validate(row).model_dump(exclude_none=True))
+            except ValueError as exc:
+                raise ValueError(f"{path}:{n}: {exc}") from exc
+            continue
+        answer = row.get("answer")
+        actions = row.get("actions")
+        if not isinstance(row.get("prompt"), str) or not row["prompt"].strip():
+            raise ValueError(f"{path}:{n}: expected a prompt")
+        if (answer is None) == (actions is None):
+            raise ValueError(f"{path}:{n}: supply either answer or actions")
+        if answer is not None and (not isinstance(answer, str) or not answer.strip()):
+            raise ValueError(f"{path}:{n}: empty answer")
+        if not isinstance(row.get("images", []), list):
+            raise ValueError(f"{path}:{n}: images must be a list")
+        rows.append(row)
     if not rows:
         raise ValueError("Empty training set")
     if len({"steps" in row for row in rows}) > 1:

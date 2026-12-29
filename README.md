@@ -120,6 +120,24 @@ The launcher uses all visible GPUs by default. Set `CUDA_VISIBLE_DEVICES=0,1,2,3
 
 ### 2. Prepare SFT and GRPO data
 
+Both stages accept a JSONL file, a dataset directory or a single episode directory in `data` / `--data`.
+
+#### Three-camera episode directories
+
+See the [runnable sample](examples/training/dataset/episode_000001). Each `episode_000001/` contains three camera folders and two JSONL files. The loader joins by local `frame_index`, never by line number.
+
+| Entry | Contents |
+| --- | --- |
+| `head/`, `left_wrist/`, `right_wrist/` | Synchronized JPEGs such as `000000.jpg` in each folder. The loader uses Ora's base, left wrist and right wrist camera names in this order. |
+| [frames.jsonl](examples/training/dataset/episode_000001/frames.jsonl) | Observations with increasing `frame_index`, optional `episode_index`, timestamp in seconds, `observation` text and either raw 20D `observation.state` or `state_bins`. |
+| [trajectory.jsonl](examples/training/dataset/episode_000001/trajectory.jsonl) | One row per selected decision. Give `task` on the first row, then use `instruction` for changes. Include `frame_index` and the corresponding targets described below. |
+
+The sample reuses the same photo in all views to test loading. To run it, replace `--data examples/training/episodes.jsonl` with `--data examples/training/dataset` in both commands below. Retain `--image-max-pixels 65536`. Every selected step contributes three images to the history.
+
+This is an editable Ora layout. For a local [LeRobotDataset v3.0](https://huggingface.co/docs/lerobot/en/lerobot-dataset-v3) with shared Parquet or video files, use the [exporter](ora/training/export_lerobot.py) in a separate environment. See the [conversion guide](docs/training.md#lerobot-v30) for action conventions and sampling. Review and annotate the exported decisions before training.
+
+#### Single-file episodes
+
 Use **one task per JSONL line**. Its ordered `steps` form a single conversation, following [Ora's interaction model](https://ora-omni.github.io/). This JSONL schema is local to the trainer. Each new observation extends the previous context. At the bare assistant header the policy chooses its first token, which starts reasoning, an action block or task completion.
 
 A compact example uses text observations to illustrate a mid-task instruction change. [episodes.jsonl](examples/training/episodes.jsonl) includes camera and state inputs for an interruption, a recovery and a grasp retry. These synthetic traces reuse [one photo](docs/media/ora-bowl-demo.jpg) with invented states and codes. Use them only to check the pipeline.

@@ -11,21 +11,26 @@ from ora.models.tokenizers.fsq import file_sha256
 from ora.models.tokenizers.fsq_action import FSQActionTokenizer, FSQActionTokenizerCfg
 
 
-def load_action_codec(root):
+def load_statistics(root):
     config = json.loads((root / "config.json").read_text())
     meta = config.get("ora_action_config") or config.get("one_model_action_config")
     if not meta:
-        raise ValueError("Raw actions require an Ora FSQ checkpoint")
+        raise ValueError("Expected an Ora checkpoint")
     sidecar = json.loads((root / meta["path"]).read_text())
-    settings = sidecar["action_tokenizer"]
-    cfg = FSQActionTokenizerCfg.model_validate(settings)
-    resolved = cfg.resolve_artifacts(root, settings)
-    codec = FSQActionTokenizer(FSQActionTokenizerCfg.model_validate(resolved))
     spec = sidecar["norm_stats"]
     path = root / spec["path"]
     if file_sha256(path) != spec["sha256"]:
         raise ValueError("Normalization statistics do not match the checkpoint")
-    stats = json.loads(path.read_text())[XDOF_EEF_ROT6D_CHUNK_EMBODIMENT_ID]["action"]
+    return sidecar, json.loads(path.read_text())[XDOF_EEF_ROT6D_CHUNK_EMBODIMENT_ID]
+
+
+def load_action_codec(root):
+    sidecar, statistics = load_statistics(root)
+    settings = sidecar["action_tokenizer"]
+    cfg = FSQActionTokenizerCfg.model_validate(settings)
+    resolved = cfg.resolve_artifacts(root, settings)
+    codec = FSQActionTokenizer(FSQActionTokenizerCfg.model_validate(resolved))
+    stats = statistics["action"]
     norm = sidecar["action_norm_type"]
     codec.validate_norm_stats(stats, norm)
     return codec, norm, stats

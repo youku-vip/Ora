@@ -19,7 +19,83 @@ export DATA=/data/train.jsonl
 
 ## 按任务准备训练数据
 
-以下 JSONL 是本仓库的训练接口，按 [Ora 官网](https://ora-omni.github.io/)展示的交互方式组织。每行包含初始指令 `task` 和非空的 `steps` 数组，可用 `episode_id` 追踪样本。训练集和验证集按任务划分，避免同一条轨迹的不同前缀落入两个集合。
+SFT 和 GRPO 都能直接把配置项 `data` 或命令行参数 `--data` 指向整个数据集目录、单个任务目录或已有的 JSONL 文件。训练集与验证集按任务拆分，避免相同任务的不同前缀分别进入训练集和验证集。
+
+### 三路相机目录
+
+[可直接加载的样例](../examples/training/dataset/episode_000001)采用每条任务轨迹一个目录的方式。样例重复使用一张照片，仅用于验证数据管线。
+
+```text
+dataset/
+├── episode_000001/
+│   ├── head/           # 000000.jpg、000001.jpg、000002.jpg
+│   ├── left_wrist/     # 文件名与 head 对齐
+│   ├── right_wrist/
+│   ├── frames.jsonl
+│   └── trajectory.jsonl
+└── episode_000002/
+    └── ...
+```
+
+[frames.jsonl](../examples/training/dataset/episode_000001/frames.jsonl) 每行是一帧观测。必填的 `frame_index` 为任务内非负整数，可跳号。相机文件名为该编号补齐六位后加 `.jpg`。三个目录按顺序映射为 `base_0_rgb`、`left_wrist_0_rgb`、`right_wrist_0_rgb`。
+
+```jsonl
+{"episode_index":1,"frame_index":0,"timestamp":0.0,"state_bins":[120,125,132,127,115,121,133,129,128,0,120,121,134,127,117,129,138,122,121,0]}
+{"episode_index":1,"frame_index":1,"timestamp":0.333333,"state_bins":[120,125,132,127,115,121,133,129,128,0,120,121,134,127,117,129,138,122,121,255]}
+{"episode_index":1,"frame_index":2,"timestamp":0.5,"state_bins":[120,125,132,127,115,121,133,129,128,0,120,121,134,127,117,129,138,122,121,255]}
+```
+
+- `episode_index` 可省略，填写时必须与目录编号一致。`timestamp` 以秒为单位，同一任务内严格递增。可选的 `observation` 只描述当前观测。
+- 有原始状态时可将 `state_bins` 换为 `"observation.state": [...]`。这是一个带点的键，值是实测双臂绝对末端位姿，每臂依次为 XYZ、Rot6D 和夹爪闭合量，先左后右，共 20 维。加载器根据检查点统计量归一化并分箱。两个状态字段不能同时出现。
+
+[trajectory.jsonl](../examples/training/dataset/episode_000001/trajectory.jsonl) 每行是一个决策。首行提供任务目标，后续新指令写入对应步骤的 `instruction`。以下示例在第一步推理后直接发出动作，第二步观察到夹爪闭合后推理并回复。
+
+```jsonl
+{"frame_index":0,"task":"Close the right gripper and tell me when it is closed.","reasoning":"Only the right gripper should close.","actions":[3,2121,3243,2784,3711]}
+{"frame_index":1,"reasoning":"The right gripper has closed and the left is still open.","answer":"The right gripper is closed."}
+{"frame_index":2,"done":true}
+```
+
+两个文件各自按 `frame_index` 严格递增，通过帧号匹配。可以保留高频观测，只在有决策的帧写入轨迹。未被引用的观测不会加入模型上下文。需要保留某步的观测和决策但不训练它时，写入该决策并加 `"loss": false`。重复帧号、缺失观测或引用帧缺少任一相机图片都会报错。每个任务独立累积上下文。
+
+```bash
+bash scripts/train_ora.sh --config configs/training/sft_lora_a100_80g.json \
+    --model "$MODEL" --data examples/training/dataset --image-max-pixels 65536 \
+    --output outputs/sft-directory --max-steps 2
+
+bash scripts/train_ora.sh --config configs/training/grpo_lora_a100_80g.json \
+    --model "$MODEL" --data examples/training/dataset/episode_000001 --image-max-pixels 65536 \
+    --output outputs/grpo-directory --max-steps 2
+```
+
+这两条命令独立检查两种训练入口。连续训练时，请按下文流程把 GRPO 的 `--model` 指向 SFT 合并后的模型。每个决策都会增加三张图片，长任务请根据实际长度调整 `max_length`，超过上限会报错。
+
+### LeRobot v3.0
+
+[原生 LeRobot v3.0](https://huggingface.co/docs/lerobot/en/lerobot-dataset-v3) 通过元数据管理共享 Parquet 和视频文件中的任务边界。已有上面的目录可直接训练。原生数据集先用 [export_lerobot](../ora/training/export_lerobot.py) 导出到新目录。导出工具调用官方 `LeRobotDataset`，读取本地数据集。LeRobot 和训练环境的 PyTorch 版本要求不同，请使用独立环境。以下命令在仓库根目录执行。
+
+```bash
+uv venv .venv-export --python 3.12
+uv pip install --python .venv-export/bin/python --torch-backend cpu \
+    lerobot==0.4.4 torch==2.8.0 torchvision==0.23.0 torchcodec==0.7.0 scipy
+HF_HUB_OFFLINE=1 .venv-export/bin/python -m ora.training.export_lerobot \
+    --root /data/lerobot-v3 --output /data/ora-episodes --action-format absolute-eef \
+    --camera-keys observation.images.head observation.images.left_wrist observation.images.right_wrist
+```
+
+`--root` 应包含 `meta/info.json`，`--output` 必须是尚不存在的目录。根据源数据实际列名设置三路相机键，顺序为头部、左腕、右腕。状态列必须是上述 20 维 `observation.state`，动作列为 `action`。选择与录制语义一致的 `--action-format`。
+
+| 模式 | 源数据的动作含义 | 采样方式 |
+| --- | --- | --- |
+| `absolute-eef` | 30 Hz，每帧 20 维双臂绝对末端目标 | 默认每 5 帧采一次。从当前任务取 `t+5` 到 `t+9` 的目标，统一转换到相对于 `t` 实测位姿的动作块。尾部不足 5 个完整未来目标的帧不作为决策起点，不跨任务补齐。 |
+| `raw` | 每帧已经有按 Ora 约定计算的 5×20 相对动作块 | 默认逐帧写入 `raw_actions` |
+| `codes` | 每帧已经有 5 个本地整数动作码 | 默认逐帧写入 `actions` |
+
+可用 `--stride` 设置决策采样间隔。导出仅保留选中的帧和原始帧号，首条任务文本写入 `task`，采样时检测到任务文本变化则写入 `instruction`。源数据中选中帧的非空字符串列 `reasoning` 和 `answer` 会随帧保留。只有推理时同轮接动作，存在回复时同轮接回复并省略动作。若关键标注不在默认采样点上，可设 `--stride 1` 密集导出后再筛选。导出不会把关节角转换成末端位姿，也不会自动推断推理、回复或任务成功。请根据日志补标 `trajectory.jsonl`。回复步骤用 `reasoning` 和 `answer` 替换动作，确认完成的最后一步用 `done` 替换动作。训练时把 `data` 改成 `/data/ora-episodes`。
+
+### 单文件轨迹
+
+以下 JSONL 是本仓库的训练接口，按 [Ora 官网](https://ora-omni.github.io/)展示的交互方式组织。每行包含初始指令 `task` 和非空的 `steps` 数组，可用 `episode_id` 追踪样本。
 
 下面省略图像和状态，展示用户临时更换目标时的标注。
 

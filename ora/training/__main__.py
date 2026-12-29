@@ -97,7 +97,7 @@ def _build_trainer(a: TrainingConfig, world: int):
         processor.image_processor.size.longest_edge = a.image_max_pixels
     processor.chat_template = TEMPLATE
     processor.tokenizer.chat_template = TEMPLATE
-    encoder = Encoder(processor, a.model, a.data.parent)
+    encoder = Encoder(processor, a.model, a.data if a.data.is_dir() else a.data.parent)
     peft = None if full else lora_config(a)
     if a.mode == "grpo":
         dataset = Prompts(rows, encoder)

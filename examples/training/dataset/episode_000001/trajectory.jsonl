@@ -1,0 +1,3 @@
+{"frame_index":0,"task":"Close the right gripper and tell me when it is closed.","reasoning":"Only the right gripper should close.","actions":[3,2121,3243,2784,3711]}
+{"frame_index":1,"reasoning":"The right gripper has closed and the left is still open.","answer":"The right gripper is closed."}
+{"frame_index":2,"done":true}
