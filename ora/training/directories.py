@@ -17,6 +17,19 @@ CAMERAS = ("head", "left_wrist", "right_wrist")
 CAMERA_NAMES = get_robot_config(XDOF_EEF_ROT6D_CHUNK_EMBODIMENT_ID).camera_names
 
 
+ANNOTATION_FIELDS = {
+    "enable_thinking",
+    "frame_index",
+    "instruction",
+    "reasoning",
+    "answer",
+    "actions",
+    "raw_actions",
+    "done",
+    "loss",
+}
+
+
 class Frame(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
     frame_index: int = Field(ge=0)
@@ -101,8 +114,8 @@ def directory_records(root: Path, model_dir):
             frame = frames[index]
             if not steps:
                 task = decision.pop("task", None)
-            decision.pop("frame_index")
-            if decision.keys() - {"instruction", "reasoning", "answer", "actions", "raw_actions", "done", "loss"}:
+
+            if decision.keys() - ANNOTATION_FIELDS:
                 raise ValueError(
                     f"{folder}: unexpected trajectory fields at frame {index}. Put task on the first row only"
                 )

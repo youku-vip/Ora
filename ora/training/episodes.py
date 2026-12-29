@@ -9,6 +9,8 @@ from ora.models.qwen3_vl_action.action_content import ROBOT_TASK_DONE_TOKEN, act
 
 from .media import EmbeddedFrame, VideoFrame, load_images
 
+DIRECT_PREFIX = "<think>\n\n</think>\n\n"
+
 
 class Step(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
@@ -20,6 +22,7 @@ class Step(BaseModel):
     instruction: str = ""
     reasoning: str | None = None
     answer: str = ""
+    enable_thinking: bool = True
     actions: list[int] | None = None
     done: bool = False
     loss: bool = True
@@ -33,11 +36,18 @@ class Step(BaseModel):
                 if self.reasoning.endswith(end):
                     self.reasoning = self.reasoning[len("<think>") : -len(end)].strip()
                     break
-        if self.reasoning is not None:
-            if not self.reasoning or self.done or bool(self.answer) == (self.actions is not None):
-                raise ValueError("Supply nonempty reasoning with exactly one of answer or actions in the same step")
-        elif self.answer or self.done == (self.actions is not None):
-            raise ValueError("Without reasoning supply actions or done=true")
+        if self.reasoning == "":
+            raise ValueError("Empty reasoning")
+        if not self.enable_thinking and (not self.answer or self.reasoning):
+            raise ValueError("Direct replies require answer without reasoning")
+        if self.done:
+            if self.reasoning or self.answer or self.actions is not None:
+                raise ValueError("done must stand alone")
+        elif self.actions is not None:
+            if self.answer:
+                raise ValueError("An answer and an action cannot share a turn")
+        elif not self.answer and not self.reasoning:
+            raise ValueError("Expected reasoning, answer, actions or done")
         if self.actions is not None and not self.actions:
             raise ValueError("Empty action block")
         if self.state_bins is not None and (
@@ -68,6 +78,17 @@ class Episode(BaseModel):
             text.extend([*step.images, step.observation, step.instruction, step.reasoning or "", step.answer])
         if any(marker in value for value in text for marker in ("<|", "<think>", "</think>")):
             raise ValueError("Supply plain text without control tokens")
+        # Lockstep simulation replays the capture after a language turn.
+        # Normalize source records once so SFT and GRPO see identical turns.
+        turns = []
+        for step in self.steps:
+            if step.reasoning and step.actions is not None:
+                turns.append(step.model_copy(update={"actions": None}))
+                if not (step.images or step.state_bins or step.observation):
+                    raise ValueError("Action replay requires a robot observation")
+                step = step.model_copy(update={"reasoning": None, "instruction": ""})
+            turns.append(step)
+        self.steps = turns
         return self
 
 
@@ -86,16 +107,15 @@ def messages(row, root: Path, *, predict=None):
         content.append({"type": "text", "text": "\n".join(filter(None, text))})
         turns.append({"role": "user", "content": content})
         if index == predict:
+            if not step.get("enable_thinking", True):
+                turns[-1]["enable_thinking"] = False
             break
         if step.get("done"):
             reply = {"is_action_turn": True, "content": ROBOT_TASK_DONE_TOKEN}
+        elif step.get("actions"):
+            reply = {"is_action_turn": True, "content": "".join(action_token_str(i) for i in step["actions"])}
         else:
-            value = "".join(action_token_str(i) for i in step.get("actions", [])) or step.get("answer", "")
-            if step.get("reasoning"):
-                # Native template places content immediately after the closed think block.
-                reply = {"reasoning_content": step["reasoning"], "content": value}
-            else:
-                reply = {"is_action_turn": True, "content": value}
+            reply = {"reasoning_content": step.get("reasoning", ""), "content": step.get("answer", "")}
         turns.append({"role": "assistant", **reply})
     return turns, load_images(root, images)
 
@@ -138,7 +158,12 @@ def episode_batch(row, encoder, max_length):
         if ids[left:begin].tolist() != header or begin >= right:
             raise ValueError("Invalid assistant header or empty decision")
         # Streaming appends the action and done delimiters itself. Text learns its stop token.
-        stop = right + int(bool(step.get("answer")))
+        if not step.get("enable_thinking", True):
+            prefix = tok.encode(DIRECT_PREFIX, add_special_tokens=False)
+            if ids[begin : begin + len(prefix)].tolist() != prefix:
+                raise ValueError("Invalid direct reply prefix")
+            begin += len(prefix)
+        stop = right + int(bool(step.get("reasoning") or step.get("answer")))
         if step.get("loss", True):
             labels[begin:stop] = ids[begin:stop]
     batch["labels"] = labels.unsqueeze(0)

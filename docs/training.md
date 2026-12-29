@@ -61,21 +61,47 @@ SFT 和 GRPO 都能直接把配置项 `data` 或命令行参数 `--data` 指向�
 
 | 帧 | 训练目标 |
 | --- | --- |
-| 0 | 推理后直接输出动作。动作来自第 5 至 9 帧的 `action`，右夹爪闭合量依次为 0.1、0.3、0.5、0.8、1。 |
+| 0 | 先结束推理回合，再重放第 0 帧的图像和状态，在新回合预测动作。动作来自第 5 至 9 帧的 `action`，右夹爪闭合量依次为 0.1、0.3、0.5、0.8、1。 |
 | 5 | 没有标注行，使用原生 `action` 第 10 至 14 帧构造动作块。 |
 | 10 | 观察到夹爪闭合，推理后直接回复 `answer`，该轮不再附加动作。 |
 | 15 | 单独输出任务完成标记。不能在此之后继续标注。 |
 
-第二条任务为 `Close the left gripper and confirm.`，以下是 `episode_000001/trajectory.jsonl` 的全部内容。第 5 帧也有推理，随后直接输出由该任务第 10 至 14 帧构造的动作。
+第二条任务为 `Close the left gripper and confirm.`，以下是 `episode_000001/trajectory.jsonl` 的全部内容。第 5 帧观察到夹爪仍在闭合，先判断再重放这一帧，单独预测第 10 至 14 帧的动作。第 10 帧模拟用户关闭思考后提问。
 
 ```jsonl
 {"frame_index":0,"reasoning":"<think>Only the left gripper should close.</think>"}
-{"frame_index":5,"reasoning":"<think>Maintain the left grip.</think>"}
-{"frame_index":10,"reasoning":"<think>The left gripper is closed.</think>","answer":"The left gripper is closed."}
+{"frame_index":5,"reasoning":"<think>The left gripper is still closing. Maintain the target.</think>"}
+{"frame_index":10,"instruction":"Is the left gripper closed?","enable_thinking":false,"answer":"The left gripper is closed."}
 {"frame_index":15,"done":true}
 ```
 
-推荐写 `<think>判断</think>`。加载器也接受纯文本或重复起始标签 `<think>判断<think>`，由模板统一渲染一对标签。推理与回复或动作在同一条助手消息中。只有当本帧能从原生数据生成动作时，才可只标推理。普通采样点无需逐行标注。纯动作任务可保留空标注文件，前提是能生成有效动作。标注帧即使不在采样点上也会保留，`loss: false` 可将该帧仅用作历史。
+#### 什么时候标 reasoning 和 answer
+
+[官方仿真入口](https://huggingface.co/spaces/Amazon-FAR/Ora)可用于观察交互。回合边界依据[首 token 路由](../ora/inference/trtllm/turn_protocol.py)、[流式推理后端](../ora/inference/streaming/trt_backend.py)和[同步仿真重放](playground.md#headless-abc-and-reasoning-suites)。下表是本仓库的标注建议。官方没有在这些接口中规定每次闭爪或每隔几帧必须推理，采样间隔也不会触发思考。
+
+| 当帧可见的事件 | 标注字段 | 训练时如何处理 |
+| --- | --- | --- |
+| 常规移动、持续夹持、沿已确定的轨迹搬运 | 普通采样点可不写 | 仅动作 |
+| 需要选目标、决定抓取点、应对改令或切换子任务 | `reasoning` | 文本回合结束后重放同帧，另起动作回合 |
+| 闭爪后需要判断接触、空抓或滑落，随后重试或提起 | `reasoning` | 只用当帧已有证据。闭爪指令本身不能证明抓取成功 |
+| 只有判断，后续动作依赖新观测或该帧没有动作 | `reasoning` 和 `text_only: true` | 单独结束文本回合，跳过该帧动作采样 |
+| 用户询问进度、需要澄清目标、请求协助或要求完成后告知 | `reasoning` 和 `answer` | 同一文本回合先判断再回复，不生成动作 |
+| 有回复但没有推理内容 | `answer` | 默认生成空思考块后回复。只有操作员明确关闭思考时才加 `enable_thinking: false`，此时由输入预填空块，仅监督回复与结束符 |
+| 任务已确认完成 | 仅 `done: true` | 单独的任务完成标记。需要通知用户时先在较早的帧回复 |
+
+推荐写 `<think>判断</think>`。纯文本和旧版重复起始标签也会规范为一对标签。不要把模型的判断复制到 `answer`，只有面向用户的内容才填回复。普通纯动作任务可以保留空标注文件。每个采样间隔外的标注帧也会保留。`loss: false` 使该条记录展开的所有回合仅作为历史。
+
+第一条轨迹实际有 5 个助手回合，第二条有 6 个。第一个样例的回合顺序如下，省略具体视觉和动作 token，换行由模板生成。
+
+| 回合 | 用户侧输入 | 助手侧输出 |
+| --- | --- | --- |
+| 1 | 第 0 帧观测和初始任务 | `<think>Only the right gripper should close.</think><\|im_end\|>` |
+| 2 | 重放第 0 帧观测，不重复任务或新指令 | 5 个动作码 |
+| 3 | 第 5 帧观测 | 5 个动作码 |
+| 4 | 第 10 帧观测 | `<think>The right gripper is closed.</think>The right gripper is closed.<\|im_end\|>` |
+| 5 | 第 15 帧观测 | `<\|robot_task_done\|>` |
+
+每个回合都有独立的助手消息头。动作回合不能以 `<think>` 开始。实际控制时若下一次观测已经变化，请在原帧标 `text_only: true`，将动作保留在真正的决策帧。
 
 在四套 A100 配置中均可添加或修改以下字段。默认按头部、左腕、右腕顺序读取三路图像。若数据集的列名不同，按此顺序修改 `lerobot_camera_keys`。路径相对于启动目录。
 
@@ -86,7 +112,8 @@ SFT 和 GRPO 都能直接把配置项 `data` 或命令行参数 `--data` 指向�
   "lerobot_action_format": "absolute-eef",
   "lerobot_stride": 5,
   "action_input": "raw",
-  "image_max_pixels": 65536
+  "image_max_pixels": 65536,
+  "max_length": 2048
 }
 ```
 
@@ -106,7 +133,7 @@ SFT 和 GRPO 都能直接把配置项 `data` 或命令行参数 `--data` 指向�
 
 ```bash
 DATA=examples/training/lerobot_v3
-args=(--data "$DATA" --lerobot-action-format absolute-eef --lerobot-stride 5 --action-input raw --image-max-pixels 65536)
+args=(--data "$DATA" --lerobot-action-format absolute-eef --lerobot-stride 5 --action-input raw --image-max-pixels 65536 --max-length 2048)
 bash scripts/train_ora.sh --config configs/training/sft_lora_a100_80g.json \
     --model "$MODEL" "${args[@]}" --output outputs/v3-sft --max-steps 2
 python -m ora.training merge --model "$MODEL" --adapter outputs/v3-sft/final --output outputs/v3-merged
@@ -142,7 +169,7 @@ dataset/
 - `episode_index` 可省略，填写时必须与目录编号一致。`timestamp` 以秒为单位，同一任务内严格递增。可选的 `observation` 只描述当前观测。
 - 有原始状态时可将 `state_bins` 换为 `"observation.state": [...]`。这是一个带点的键，值是实测双臂绝对末端位姿，每臂依次为 XYZ、Rot6D 和夹爪闭合量，先左后右，共 20 维。加载器根据检查点统计量归一化并分箱。两个状态字段不能同时出现。
 
-[trajectory.jsonl](../examples/training/dataset/episode_000001/trajectory.jsonl) 每行是一个决策。首行提供任务目标，后续新指令写入对应步骤的 `instruction`。以下示例在第一步推理后直接发出动作，第二步观察到夹爪闭合后推理并回复。
+[trajectory.jsonl](../examples/training/dataset/episode_000001/trajectory.jsonl) 每行是一个决策。首行提供任务目标，后续新指令写入对应步骤的 `instruction`。以下示例在第一步先推理，再重放同一观测执行动作，第二步观察到夹爪闭合后推理并回复。
 
 ```jsonl
 {"frame_index":0,"task":"Close the right gripper and tell me when it is closed.","reasoning":"Only the right gripper should close.","actions":[3,2121,3243,2784,3711]}
@@ -185,7 +212,7 @@ HF_HUB_OFFLINE=1 .venv-export/bin/python -m ora.training.export_lerobot \
 | `raw` | 每帧已经有按 Ora 约定计算的 5×20 相对动作块 | 默认逐帧写入 `raw_actions` |
 | `codes` | 每帧已经有 5 个本地整数动作码 | 默认逐帧写入 `actions` |
 
-可用 `--stride` 设置决策采样间隔。导出仅保留选中的帧和原始帧号，首条任务文本写入 `task`，采样时检测到任务文本变化则写入 `instruction`。源数据中选中帧的非空字符串列 `reasoning` 和 `answer` 会随帧保留。只有推理时同轮接动作，存在回复时同轮接回复并省略动作。若关键标注不在默认采样点上，可设 `--stride 1` 密集导出后再筛选。导出不会把关节角转换成末端位姿，也不会自动推断推理、回复或任务成功。请根据日志补标 `trajectory.jsonl`。回复步骤用 `reasoning` 和 `answer` 替换动作，确认完成的最后一步用 `done` 替换动作。训练时把 `data` 改成 `/data/ora-episodes`。
+可用 `--stride` 设置决策采样间隔。导出仅保留选中的帧和原始帧号，首条任务文本写入 `task`，采样时检测到任务文本变化则写入 `instruction`。源数据中选中帧的非空字符串列 `reasoning` 和 `answer` 会随帧保留。只有推理时在重放观测后另起动作回合，存在回复时同轮接回复并省略动作。若关键标注不在默认采样点上，可设 `--stride 1` 密集导出后再筛选。导出不会把关节角转换成末端位姿，也不会自动推断推理、回复或任务成功。请根据日志补标 `trajectory.jsonl`。回复步骤用 `reasoning` 和 `answer` 替换动作，确认完成的最后一步用 `done` 替换动作。训练时把 `data` 改成 `/data/ora-episodes`。
 
 ### 单文件轨迹
 
@@ -199,7 +226,7 @@ HF_HUB_OFFLINE=1 .venv-export/bin/python -m ora.training.export_lerobot \
 
 | 步骤 | 本步新增的输入 | 本步训练目标 |
 | --- | --- | --- |
-| 1 | 首帧观测和初始指令 | `reasoning` 判断方位，同轮用 `actions` 开始移动 |
+| 1 | 首帧观测和初始指令 | `reasoning` 判断方位，重放观测后用 `actions` 开始移动 |
 | 2 | 夹爪居中 | 根据第一步的判断输出动作块 |
 | 3 | 夹爪右移和用户的新指令 | 结合已执行动作重新判断方向，可附一句回复 |
 | 4 | 最新夹爪位置 | 结合前面三步的观测、推理、动作和改令输出新动作块 |
@@ -213,16 +240,13 @@ HF_HUB_OFFLINE=1 .venv-export/bin/python -m ora.training.export_lerobot \
 - `state_bins` 包含 20 个 0 到 255 的整数。先用匹配的统计量归一化，再用策略配套的状态分词器离散化。加载器将每个值补齐到三位。
 - `observation` 只描述当前可见的信息。`task` 在首步插入一次，中途新增的指令写在当步的 `instruction`。不要提前写入后续指令或结果。
 
-每次观测对应一条助手消息。允许四种组合，分别是推理后回复、推理后执行动作、直接执行动作和 `done: true`。动作可以用 `raw_actions` 或 `actions` 表示。推理结束后，模型在同一轮选择回复或动作。除模板换行外，中间没有结束符、新观测或新的助手消息头。
+单文件和可编辑目录允许只标推理。源记录中同时出现 `reasoning` 和 `raw_actions` 或 `actions` 时，加载器拆成两个独立回合。重放时保留相机、实测状态和观测描述，沿用相同帧号。初始任务及新增指令只发送一次。若回复与动作对应不同观测，按各自的真实帧号标注。
 
-单文件轨迹中只有 `reasoning` 的步骤会报错。请根据日志补齐同一轮的回复或动作。如果下一步动作依赖新观测，不能直接将它移到前一步。当前[TRT 推理路由](../ora/inference/trtllm/turn_protocol.py)按首个 token 分流，尚不支持执行推理后同轮生成的动作。
-
-- 在任务开始、夹爪闭合、子任务切换、用户干预或异常恢复等关键节点，用 `reasoning` 写简短判断。在同一步骤里写入回复 `answer` 或动作块（`raw_actions` 或 `actions`）。模板自动添加 `<think>` 和 `</think>`。
 - 普通执行步骤直接写动作块，省略 `reasoning`。
 - 确认任务完成时在最后一步写 `"done": true`，对应 `<|robot_task_done|>`。未完成的轨迹可以不标结束。
 - 某步只作为历史时，保留其决策并加 `"loss": false`。它仍会影响后续决策。每条轨迹至少有一个参与训练的决策。
 
-**SFT** 将整条轨迹编码为一个因果序列。每个启用的助手决策只监督一次，包括决定类型的首 token、推理及其后的回复或动作码，以及文本结束符或任务结束标记。观测、用户指令、消息头、动作和任务结束后的固定分隔符不计算损失。
+**SFT** 将整条轨迹编码为一个因果序列。每个启用的助手决策只监督一次，包括决定类型的首 token、推理、可选回复或独立的动作码，以及文本结束符或任务结束标记。观测、用户指令、消息头、动作和任务结束后的固定分隔符不计算损失。
 
 **GRPO** 对每个启用的决策点分别构造前缀。以上例第 3 步为例，模型能看到前两步的完整历史和“换成黄碗”，看不到第 3 步的标注或之后的帧。第 4 步沿用示范中的第 3 步判断。候选动作不会改变下一帧，训练不会连接仿真器或控制实机。
 
@@ -240,7 +264,7 @@ SFT 和 GRPO 共用动作加载器。四套 A100 配置都支持 `action_input` 
 
 **原始动作的坐标约定**沿用 [Ora-BF16 的动作定义](workflows/trt-inference.md#policy-contract)。以观测时刻 `t` 的实测位姿为锚点，取 `t+5` 到 `t+9` 共五行。每行 20 个数，先左臂再右臂，每臂依次包含位置增量 XYZ、六维旋转增量和夹爪绝对闭合量。旋转满足 `R_goal = delta_R @ R_anchor`。夹爪下标为 9 和 19，0 表示张开，1 表示闭合。原始关节角日志需要先转换到这个末端坐标格式。不要提前归一化，也不要把当前帧之后的动作写进观测。
 
-[原始样例](../examples/training/episodes_raw.jsonl)中，右夹爪闭合量依次为 0.1、0.3、0.5、0.8、1.0。用配套 Ora-BF16 编码器得到[等价动作码样例](../examples/training/episodes_codes.jsonl)中的 `[3, 2121, 3243, 2784, 3711]`。两份样例里，推理和动作都在第一条助手消息中。请勿手动添加词表偏移或结束符。
+[原始样例](../examples/training/episodes_raw.jsonl)中，右夹爪闭合量依次为 0.1、0.3、0.5、0.8、1.0。用配套 Ora-BF16 编码器得到[等价动作码样例](../examples/training/episodes_codes.jsonl)中的 `[3, 2121, 3243, 2784, 3711]`。两份样例里，第一条助手消息只含推理，第二条只含动作。请勿手动添加词表偏移或结束符。
 
 原始模式会校验检查点的 `norm_stats.json`、`action_tokenizer.pt` 和 `action_tokenizer_stats.json`，各进程加载数据时在 CPU 上分批编码，每个动作块只编码一次，后续各轮训练复用动作码。无需另存量化文件。训练目标仍为离散 token，FSQ 编解码器始终冻结。GRPO 自定义奖励收到的参考动作与预测动作均为局部码。
 
@@ -266,12 +290,12 @@ bash scripts/train_ora.sh --config configs/training/grpo_full_a100_80g.json \
 
 | 步骤 | 右夹爪及目标的观测 | 训练目标 |
 | --- | --- | --- |
-| 1 | 蓝碗在右侧 | `reasoning` 确定位置，紧接 `actions` 靠近 |
+| 1 | 蓝碗在右侧 | `reasoning` 确定位置，重放后用 `actions` 靠近 |
 | 2 | 夹爪张开，位于碗沿旁 | `actions` 尝试闭合 |
-| 3 | 第一次闭合，碗沿在两指外 | `reasoning` 判断空抓，紧接 `actions` 开始重试 |
+| 3 | 第一次闭合，碗沿在两指外 | `reasoning` 判断空抓，重放后用 `actions` 开始重试 |
 | 4 | 夹爪仍然闭合 | `actions` 继续张开并调整位置 |
 | 5 | 碗沿位于张开的两指之间 | `actions` 再次尝试闭合 |
-| 6 | 第二次闭合，手指接触碗沿 | `reasoning` 判断接触，紧接 `actions` 开始提起 |
+| 6 | 第二次闭合，手指接触碗沿 | `reasoning` 判断接触，重放后用 `actions` 开始提起 |
 | 7 | 碗沿仍在两指之间 | `actions` 维持夹持并提起 |
 | 8 | 碗已离开桌面 | `done` 标记任务完成 |
 
@@ -373,11 +397,11 @@ bash scripts/train_ora.sh grpo outputs/sft_full/final /data/grpo.jsonl outputs/g
 
 TRL 负责组内采样、跨卡汇总奖励、优势标准化、裁剪和 KL 正则化。全量 GRPO 预设用 `beta=0` 节省参考模型显存。设为正值时 TRL 将额外加载冻结参考模型。LoRA 模式通过禁用适配器计算参考概率。可配置 `temperature`、裁剪参数 `epsilon` 和每批候选的复用次数 `num_iterations`。全局生成批量取（卡数 × `batch_size`）与 `group_size` 的最小公倍数，数据量至少覆盖一个生成批次。例如 8 卡、组大小 4 时，每批需要至少 2 条提示。--accum 控制梯度累积的微步数。
 
-策略和参考模型在同一个前缀下使用相同的生成约束。首个 token 可选推理、动作或结束。采样到动作码后补齐动作块，采样到推理标记后先生成推理，再根据自身输出选择回复或动作。轨迹模式下 `max_new_tokens` 至少为 6，包含 5 个动作码和固定分隔符。组合步骤还需为推理、模板换行和后续回复或完整动作块留足长度。
+策略和参考模型在同一个前缀下使用相同的生成约束。首个 token 可选推理、动作或结束。采样到动作码后补齐动作块，采样到推理标记后只能继续文本，关闭思考块后可回复或结束。直接回复模式使用预填的空思考块。轨迹模式下 `max_new_tokens` 至少为 6，包含 5 个动作码和固定分隔符。文本回合需为推理、模板换行及可选回复留足长度。
 
-默认奖励先检查是否需要推理和最终输出类型，选错或生成不完整得零分。推理和回复使用忽略大小写的字符串相似度，动作按相同位置的码命中率打分。组合步骤取推理与后续输出两项分数的均值。结束决策按是否正确结束打分。动作码奖励通常很稀疏，不能代表真实成功率。若 `reward_std` 持续为零，组内没有相对偏好信号。初始 `loss` 接近零时可结合 `grad_norm` 判断是否有梯度。
+默认奖励先检查是否需要推理和最终输出类型，选错或生成不完整得零分。推理和回复使用忽略大小写的字符串相似度，动作按相同位置的码命中率打分。同轮含推理与回复时取两项均值。重放后的动作独立评分。结束决策按是否正确结束打分。动作码奖励通常很稀疏，不能代表真实成功率。若 `reward_std` 持续为零，组内没有相对偏好信号。初始 `loss` 接近零时可结合 `grad_norm` 判断是否有梯度。
 
-通过 `--reward my_rewards:score` 加载可导入的函数，返回有限数值，越大越好。轨迹模式下 `row["step_index"]` 从 0 开始，`row["steps"]` 只包含截至当前步骤的记录，最后一项含当前参考决策。预测字典与上述四种组合一致，生成不完整则返回空字典。以下示例在默认奖励上增加少量类型判断分，便于检查模型是否能选择合适的决策类型。
+通过 `--reward my_rewards:score` 加载可导入的函数，返回有限数值，越大越好。轨迹模式下 `row["step_index"]` 是展开后从 0 开始的回合索引，原始帧号为 `row["steps"][-1]["frame_index"]`。`row["steps"]` 只包含截至当前步骤的记录，最后一项含当前参考决策。预测字典只包含当前回合的输出字段，生成不完整则返回空字典。以下示例在默认奖励上增加少量类型判断分，便于检查模型是否能选择合适的决策类型。
 
 ```python
 from ora.training.objectives import default_reward
@@ -385,8 +409,8 @@ from ora.training.objectives import default_reward
 
 def score(row, prediction):
     target = row["steps"][-1]
-    kind = "done" if target.get("done") else "actions" if "actions" in target else "answer"
-    matched = kind in prediction and bool(target.get("reasoning")) == bool(prediction.get("reasoning"))
+    expected = {k for k in ("reasoning", "answer", "actions", "done") if target.get(k)}
+    matched = set(prediction) == expected
     return 0.1 * float(matched) + 0.9 * default_reward(row, prediction)
 ```
 

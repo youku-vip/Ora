@@ -48,21 +48,24 @@ def test_shared_video_and_parquet():
         hand = ["right", "left"][ep]
         assert row["task"] == f"Close the {hand} gripper and confirm."
         steps = row["steps"]
-        assert [s["frame_index"] for s in steps] == [0, 5, 10, 15]
-        assert steps[0]["actions"] == ([10, 30, 50, 80, 100] if not ep else [0] * 5)
-        assert steps[1]["actions"] == [100 if not ep else 0] * 5
-        assert steps[2]["state_bins"][19 - 10 * ep] == 100
-        assert steps[2]["answer"] == f"The {hand} gripper is closed."
-        assert "actions" not in steps[2] and steps[3]["done"]
-        turns, images = messages(row, ROOT, predict=2)
-        assert len(turns) == 5 and len(images) == 9
+        indexes = [0, 0, 5, 5, 10, 15] if ep else [0, 0, 5, 10, 15]
+        assert [s["frame_index"] for s in steps] == indexes
+        assert steps[1]["actions"] == ([10, 30, 50, 80, 100] if not ep else [0] * 5)
+        assert steps[-3]["actions"] == [100 if not ep else 0] * 5
+        assert steps[-2]["state_bins"][19 - 10 * ep] == 100
+        assert steps[-2]["answer"] == f"The {hand} gripper is closed."
+        assert "actions" not in steps[-2] and steps[-1]["done"]
+        turns, images = messages(row, ROOT, predict=len(steps) - 2)
+        assert len(turns) == 2 * len(steps) - 3 and len(images) == 3 * (len(steps) - 1)
         assert turns[1]["reasoning_content"] == f"Only the {hand} gripper should close."
-        assert ("reasoning_content" in turns[3]) == bool(ep)
-        assert steps[2]["answer"] not in str(turns)
+        assert turns[1]["content"] == "" and turns[3]["is_action_turn"]
+        assert row["task"] not in str(turns[2])
+        assert turns[-1].get("enable_thinking", True) == (not ep)
+        assert steps[-2]["answer"] not in str(turns)
         for i, image in enumerate(images):
             rgb = np.asarray(image).mean(axis=(0, 1))
             assert rgb.argmax() == i % 3
-            assert rgb.mean() == pytest.approx(30 + ep * 85 + (i // 3) * 15 + 65 / 3, abs=3)
+            assert rgb.mean() == pytest.approx(30 + ep * 85 + indexes[i // 3] * 3 + 65 / 3, abs=3)
 
 
 def test_sample_uses_only_parquet_actions(tmp_path):
@@ -85,7 +88,8 @@ def test_sample_uses_only_parquet_actions(tmp_path):
 
     rows = read_rows(root, ROOT, "raw", action_format="absolute-eef", stride=5)
     for ep, row in enumerate(rows):
-        first, second, reply, done = row["steps"]
+        first, second = [s for s in row["steps"] if "actions" in s]
+        reply, done = row["steps"][-2:]
         start = ep * 16
         assert first["actions"] == list(range(start + 5, start + 10))
         assert second["actions"] == list(range(start + 10, start + 15))
@@ -100,12 +104,12 @@ def test_sparse_labels_override_native_actions(tmp_path):
     ]
     write_labels(tmp_path, labels)
     row = read_rows(ROOT, ROOT, trajectory_root=tmp_path, stride=5)[0]
-    assert [s["frame_index"] for s in row["steps"]] == [0, 2, 5, 7]
+    assert [s["frame_index"] for s in row["steps"]] == [0, 2, 2, 5, 7]
     assert row["steps"][1]["reasoning"] == "Close."
-    assert row["steps"][1]["actions"] == [4] * 5
-    assert "actions" not in row["steps"][2]
+    assert row["steps"][2]["actions"] == [4] * 5
+    assert "actions" not in row["steps"][3]
     row = read_rows(ROOT, ROOT, "codes", trajectory_root=tmp_path, action_format="sidecar")[0]
-    assert [s["frame_index"] for s in row["steps"]] == [2, 5, 7]
+    assert [s["frame_index"] for s in row["steps"]] == [2, 2, 5, 7]
 
 
 @pytest.mark.parametrize(
@@ -180,5 +184,19 @@ def test_prechunked_parquet(tmp_path, layout):
     write_labels(root, [dict(frame_index=1, reasoning="<think>Move.</think>")])
     rows = read_rows(root, ROOT, layout)
     for ep, row in enumerate(rows):
-        assert [s["actions"] for s in row["steps"]] == [[16 * ep + i] * 5 for i in range(16)]
+        assert [s["actions"] for s in row["steps"] if "actions" in s] == [[16 * ep + i] * 5 for i in range(16)]
         assert row["steps"][1]["reasoning"] == "Move."
+
+
+def test_text_only_tail_and_replay_instruction(tmp_path):
+    write_labels(
+        tmp_path,
+        [
+            dict(frame_index=2, instruction="Switch", reasoning="Change arm"),
+            dict(frame_index=14, reasoning="Check.", text_only=True),
+        ],
+    )
+    steps = read_rows(ROOT, ROOT, trajectory_root=tmp_path)[0]["steps"]
+    assert [s["frame_index"] for s in steps] == [0, 2, 2, 5, 14]
+    assert steps[1]["instruction"] == "Switch" and not steps[2]["instruction"]
+    assert "actions" not in steps[-1] and steps[-1]["reasoning"] == "Check."

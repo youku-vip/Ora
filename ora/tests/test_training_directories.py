@@ -47,23 +47,23 @@ def test_directory_join_and_history(tmp_path):
     episode(tmp_path, 1)
     rows = read_rows(tmp_path)
     assert [row["task"] for row in rows] == ["Task 1", "Task 2"]
-    assert [s["observation"] for s in rows[1]["steps"]] == ["frame 0", "frame 2"]
+    assert [s["observation"] for s in rows[1]["steps"]] == ["frame 0", "frame 0", "frame 2"]
     assert list(rows[1]["steps"][0]["images"]) == list(CAMERA_NAMES)
-    prompt, images = messages(rows[1], tmp_path, predict=1)
+    prompt, images = messages(rows[1], tmp_path, predict=2)
     assert "Task 1" not in str(prompt) and "Stopped" not in str(prompt)
     assert prompt[1]["reasoning_content"] == "Reach"
-    assert prompt[1]["content"] == "<|action_1|>" * 5
-    assert [im.getpixel((0, 0))[0] for im in images] == [0, 20, 40, 2, 22, 42]
-    assert messages(read_rows(second)[0], second, predict=1)[0] == prompt
+    assert prompt[3]["content"] == "<|action_1|>" * 5
+    assert [im.getpixel((0, 0))[0] for im in images] == [0, 20, 40, 0, 20, 40, 2, 22, 42]
+    assert messages(read_rows(second)[0], second, predict=2)[0] == prompt
 
 
 def test_bundled_directory():
     (row,) = read_rows(EXAMPLE)
     assert row["steps"][-1]["done"]
-    prompt, images = messages(row, EXAMPLE, predict=1)
-    assert len(images) == 6
-    assert prompt[1]["content"].startswith("<|action_3|>")
-    assert row["steps"][1]["answer"] not in str(prompt)
+    prompt, images = messages(row, EXAMPLE, predict=2)
+    assert len(images) == 9
+    assert prompt[3]["content"].startswith("<|action_3|>")
+    assert row["steps"][2]["answer"] not in str(prompt)
 
 
 @pytest.mark.parametrize(

@@ -30,7 +30,11 @@ def _video_frames(path, requests):
         stream = container.streams.video[0]
         container.seek(int(requests[0][1]["seconds"] / stream.time_base), stream=stream)
         frames = container.decode(stream)
+        previous = image = None
         for index, ref in requests:
+            if image is not None and ref["seconds"] == previous:
+                yield index, image.copy()
+                continue
             target = ref["seconds"]
             tolerance = 0.49 / ref["fps"]
             for frame in frames:
@@ -38,7 +42,9 @@ def _video_frames(path, requests):
                     continue
                 if frame.time > target + tolerance:
                     raise ValueError(f"{path}: missing video frame at {target}s")
-                yield index, frame.to_image().convert("RGB")
+                image = frame.to_image().convert("RGB")
+                previous = target
+                yield index, image
                 break
             else:
                 raise ValueError(f"{path}: video ends before {target}s")

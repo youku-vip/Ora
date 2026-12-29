@@ -68,8 +68,8 @@ def export_episode(dataset, folder, episode, keys, action_format, stride):
                 if text and text.strip():
                     decision[field] = text.strip()
             if "answer" in decision:
-                if "reasoning" not in decision:
-                    raise ValueError(f"Answer without reasoning at dataset index {index}")
+                if item.get("enable_thinking") is False:
+                    decision["enable_thinking"] = False
             elif action_format == "absolute-eef":
                 if item["action_is_pad"].any() or tuple(action.shape) != (5, 20):
                     raise ValueError("Expected five unpadded 20D absolute EEF goals")

@@ -138,9 +138,33 @@ Complete [episode 0 annotations](examples/training/lerobot_v3/episode_000000/tra
 {"frame_index":15,"done":true}
 ```
 
-Frame 0 pairs reasoning with the action targets from local frames 5–9. Frame 5 has no annotation and uses targets from frames 10–14. Frame 10 pairs reasoning with a reply and frame 15 ends the task. [Episode 1](examples/training/lerobot_v3/episode_000001/trajectory.jsonl) shows how to annotate just the reasoning at a frame with a native action. The template emits exactly one `<think>…</think>` pair immediately followed by the reply or action in that same turn.
+Frame 0 gives **two assistant turns**. First the policy emits a complete text turn with no spoken reply. The simulator replays the same three images and state without repeating the instruction. A new assistant turn emits five action tokens derived from frames 5–9. Frame 5 uses targets from frames 10–14 without a text turn. Frame 10 includes the requested confirmation and frame 15 ends the task.
 
-For both commands below, use `--data examples/training/lerobot_v3 --lerobot-action-format absolute-eef --lerobot-stride 5 --action-input raw --image-max-pixels 65536` in place of the data and image flags. This mode requires 30 Hz, 20D bimanual end-effector states and absolute action targets. It builds actions from frames `t+5` through `t+9` relative to the measured pose at `t`. Annotations between stride positions are always included. See the [native training guide](docs/training.md#lerobot-v30) for camera mapping, pre-chunked actions, code-only labels, and sampling limits.
+Complete [episode 1 annotations](examples/training/lerobot_v3/episode_000001/trajectory.jsonl) for “Close the left gripper and confirm.” Here the operator explicitly disables thinking for the question at frame 10.
+
+```jsonl
+{"frame_index":0,"reasoning":"<think>Only the left gripper should close.</think>"}
+{"frame_index":5,"reasoning":"<think>The left gripper is still closing. Maintain the target.</think>"}
+{"frame_index":10,"instruction":"Is the left gripper closed?","enable_thinking":false,"answer":"The left gripper is closed."}
+{"frame_index":15,"done":true}
+```
+
+#### When to annotate reasoning and replies
+
+The [Ora Space](https://huggingface.co/spaces/Amazon-FAR/Ora) demonstrates interaction. The [first-token router](ora/inference/trtllm/turn_protocol.py), [streaming backend](ora/inference/streaming/trt_backend.py) and [lockstep replay](docs/playground.md#headless-abc-and-reasoning-suites) define the protocol used here. The following labeling recommendations describe this trainer. The model chooses the route in autonomous mode. No gripper threshold or timer forces a text turn.
+
+| What the operator or robot observes | Annotation | Training target |
+| --- | --- | --- |
+| Routine reach, transport or steady grip | No row needed at a sampled frame | Five action codes |
+| Planning, a changed goal, contact, a missed grasp or recovery that changes the next move | `reasoning` | Text ends, same observation is replayed, separate action turn |
+| Only a judgment was recorded, with no immediate action | `reasoning`, `text_only: true` | Text ends without sampling a native action |
+| User question, clarification request or requested confirmation | `reasoning` and `answer` | One text turn with an audible reply |
+| Reply without a recorded rationale | `answer` | Empty think block then reply. Set `enable_thinking: false` only for an explicit direct chat request to prefill that block. |
+| Verified terminal state | `done: true` alone | Task-done token |
+
+Use the frame on which evidence was available. A close command alone cannot establish a successful grasp. Keep a later action on its own frame if it depends on a new observation. The two synthetic episodes produce five and six training turns respectively.
+
+For both commands below, use `--data examples/training/lerobot_v3 --lerobot-action-format absolute-eef --lerobot-stride 5 --action-input raw --image-max-pixels 65536 --max-length 2048` in place of the data and image flags. This mode requires 30 Hz, 20D bimanual end-effector states and absolute action targets. It builds actions from frames `t+5` through `t+9` relative to the measured pose at `t`. Annotations between stride positions are always included. See the [native training guide](docs/training.md#lerobot-v30) for camera mapping, pre-chunked actions, code-only labels, and sampling limits.
 
 #### Three-camera episode directories
 
@@ -152,7 +176,7 @@ See the [runnable sample](examples/training/dataset/episode_000001). Each `episo
 | [frames.jsonl](examples/training/dataset/episode_000001/frames.jsonl) | Observations with increasing `frame_index`, optional `episode_index`, timestamp in seconds, `observation` text and either raw 20D `observation.state` or `state_bins`. |
 | [trajectory.jsonl](examples/training/dataset/episode_000001/trajectory.jsonl) | One row per selected decision. Give `task` on the first row, then use `instruction` for changes. Include `frame_index` and the corresponding targets described below. |
 
-The sample reuses the same photo in all views to test loading. To run it, replace `--data examples/training/episodes.jsonl` with `--data examples/training/dataset` in both commands below. Retain `--image-max-pixels 65536`. Every selected step contributes three images to the history.
+The sample reuses the same photo in all views to test loading. To run it, replace `--data examples/training/episodes.jsonl` with `--data examples/training/dataset` in both commands below. Retain `--image-max-pixels 65536`. Each observation, including a replay, contributes three images to the history.
 
 If you need individually editable JPEGs, the [optional exporter](ora/training/export_lerobot.py) creates this layout from a local v3.0 dataset.
 
@@ -172,17 +196,16 @@ A compact example uses text observations to illustrate a mid-task instruction ch
 | `steps[].images` | Map camera names to paths relative to the JSONL file, in deployment order, e.g. `{"top":"top/001.jpg","wrist":"wrist/001.jpg"}`. |
 | `state_bins` | 20 integers in 0–255, after applying the checkpoint's state normalization and binning. |
 | `observation`, `instruction` | Current observation text and newly received user input. Supply at least one of images, state, observation or instruction per step. |
-| `reasoning` | Plain text at key decisions such as planning, gripper closure, subtask transitions, interruptions or recovery. Follow it with either a reply (`answer`) or an action block (`raw_actions` or `actions`) in the same step. The template inserts the think markers. |
+| `reasoning` | A short judgment, plain or wrapped in `<think>…</think>`. A standalone reasoning turn may end without a reply. |
+| `answer` | User-facing text. A reply excludes an action in that record. |
 | `raw_actions` | Five rows of 20 physical values each. Supply unnormalized, observation-relative end-effector actions. The loader normalizes and encodes them with the frozen Ora FSQ codec. |
 | `actions` | Five precomputed local codes in 0–4095 for the same codec. Omit vocabulary offsets and delimiters. |
 | `done` | Set to `true` only on the final step of a completed task. |
 | `loss` | Optional, defaults to `true`. Set to `false` to keep a decision in history without training on it. |
 
-Each observation has one assistant turn. Use reasoning followed by a reply or action block, an action block alone, or `done: true`. After `</think>` and template whitespace the model emits the reply or the five action codes immediately, with no intervening observation, end token or new assistant header. In the example the first turn reasons and moves, while the third reasons and replies.
+A source step containing both reasoning and an action expands into two turns, each with its own assistant header. Only a natural-language reply can follow `</think>` within a text turn. A standalone reasoning step in single-file data stays text-only. In native LeRobot input, use `text_only: true` to suppress the automatic action. Replayed turns inherit `loss` and `frame_index`.
 
-In a standalone episode file, reasoning requires an explicit output. Recover the matching output from the same logged turn. Merging an action conditioned on a later frame would leak future information. This training format extends the [TRT turn protocol](ora/inference/trtllm/turn_protocol.py). The existing first-token TRT router does not execute inline actions after reasoning.
-
-**Gripper closure can prompt reasoning without a new instruction.** In `synthetic-gripper-close`, steps 2 and 5 command closure. At steps 3 and 6 the measured state and scene support different decisions. The first attempt missed the rim, so the same turn includes the retry action. The second shows contact, so the same turn starts lifting. Steps 4 and 7 still show closed fingers but supervise actions. Align each reasoning turn with the observation available when it occurred. Do not infer a successful grasp from a close command or force reasoning on every closed frame.
+In `synthetic-gripper-close`, source steps 3 and 6 assess different grasp outcomes. The next action turns retry and lift respectively. Routine closed-gripper steps need no reasoning.
 
 - **SFT** processes the whole episode as one causal sequence. It supervises each enabled decision once, including its first token. It masks observations, instructions, formatting headers and fixed action/completion delimiters.
 - **GRPO** samples candidates for each enabled step from the recorded history and current observation. Neither the current target nor future frames enter the prompt. This is offline training at individual decisions. It does not roll out the policy in a simulator.
@@ -240,11 +263,11 @@ python -m ora.training merge --model "$POLICY" \
     --adapter outputs/grpo-demo/final --output outputs/grpo-merged
 ```
 
-The default reward checks the output type and whether reasoning was expected. For combined turns it averages reasoning similarity with reply similarity or the fraction of matching action codes. Direct actions use code accuracy and completion uses exact match. A wrong decision type scores zero. These checks can give sparse rewards and do not measure execution success.
+The default reward checks the output type and whether reasoning was expected. Reasoning and reply text are scored by string similarity, averaged when both appear. A replayed action receives its own reward. Direct actions use code accuracy and completion uses exact match. A wrong decision type scores zero. These checks can give sparse rewards and do not measure execution success.
 
-Use `--reward my_rewards:score` for a custom finite score. For episodes, `score(row, prediction)` receives history through the labeled current step (`row["steps"][-1]`), a zero-based `row["step_index"]` and a predicted decision dictionary. See the [reward example](docs/training.md#grpo). The [alias-aware reward](examples/training/rewards.py) is for legacy text rows only.
+Use `--reward my_rewards:score` for a custom finite score. For episodes, `score(row, prediction)` receives history through the labeled current step (`row["steps"][-1]`), a zero-based expanded turn index `row["step_index"]` and a predicted decision dictionary. See the [reward example](docs/training.md#grpo). The [alias-aware reward](examples/training/rewards.py) is for legacy text rows only.
 
-- `group_size` sets candidates per decision. With eight GPUs, `batch_size=1` and `group_size=4`, each generation batch needs at least two decision points. Allow at least six tokens in `max_new_tokens` for five codes and a delimiter, plus room for the entire reasoning block and template spacing on combined turns.
+- `group_size` sets candidates per decision. With eight GPUs, `batch_size=1` and `group_size=4`, each generation batch needs at least two decision points. Allow at least six tokens in `max_new_tokens` for five codes and a delimiter, and enough space for the longest text turn.
 - The full GRPO preset sets `beta=0` to save memory. A positive value enables the KL penalty and loads a separate frozen reference for full training. LoRA uses the base policy with adapters disabled.
 - Check `reward`, `reward_std`, `grad_norm` and `kl` when enabled. If every candidate in a group gets the same score, that group supplies no preference signal. Check the reward function and sampled answers before scaling up.
 

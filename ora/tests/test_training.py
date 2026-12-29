@@ -105,7 +105,7 @@ def test_ora_action_encoding(tmp_path):
     )
     encoder = Encoder(Processor(), tmp_path, tmp_path)
     _, labels = encoder.encode({"prompt": "move", "actions": [1, 0]}, "cpu")
-    assert labels.tolist() == [[3, 2, 1]]
+    assert labels.tolist() == [[3, 2]]
     with pytest.raises(ValueError, match="local action"):
         encoder.encode({"prompt": "move", "actions": [1, 2]}, "cpu")
 

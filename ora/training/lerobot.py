@@ -3,11 +3,11 @@
 import json
 from functools import lru_cache
 
-from .directories import CAMERA_NAMES, CAMERAS, _records, _state_encoder
+from .directories import ANNOTATION_FIELDS, CAMERA_NAMES, CAMERAS, _records, _state_encoder
 from .export_lerobot import relative_chunk
 
 DEFAULT_KEYS = tuple(f"observation.images.{name}" for name in CAMERAS)
-LABELS = {"frame_index", "instruction", "reasoning", "answer", "actions", "raw_actions", "done", "loss"}
+LABELS = ANNOTATION_FIELDS | {"text_only"}
 
 
 def _path(root, template, meta, prefix, key=None):
@@ -57,7 +57,12 @@ def _decisions(frames, labels, mode, stride):
         step = labels.get(index, {"frame_index": index}).copy()
         if extra := step.keys() - LABELS:
             raise ValueError(f"Unexpected annotation fields at frame {index}: {sorted(extra)}")
-        if not (step.get("done") or step.get("answer") or "actions" in step or "raw_actions" in step):
+        text_only = step.pop("text_only", False)
+        if type(text_only) is not bool or (
+            text_only and (not step.get("reasoning") or "actions" in step or "raw_actions" in step)
+        ):
+            raise ValueError("text_only requires reasoning without an action")
+        if not (text_only or step.get("done") or step.get("answer") or "actions" in step or "raw_actions" in step):
             if mode == "absolute-eef":
                 if index + 10 > size:
                     if index in labels:

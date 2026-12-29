@@ -10,9 +10,18 @@ from ora.models.qwen3_vl_action.action_content import tokenizer_action_vocab_lay
 
 from .actions import prepare_actions
 from .directories import directory_records
-from .episodes import Episode, episode_batch, messages, validate_codes
+from .episodes import DIRECT_PREFIX, Episode, episode_batch, messages, validate_codes
 
 TEMPLATE = (Path(__file__).parents[1] / "models/qwen3_5/chat_templates/qwen3_5.jinja").read_text()
+
+
+# Per-chat direct replies prefill the empty think block. Leave the historical
+# reasoning of other turns intact even in a mixed batch.
+TEMPLATE += (
+    "{%- if add_generation_prompt and is_action_generation and messages[-1].enable_thinking is false %}"
+    + DIRECT_PREFIX
+    + "{% endif %}"
+)
 
 
 def _records(path, model_dir, native_options):
@@ -99,8 +108,8 @@ class Encoder:
             self.validate_actions(codes)
             ids = [self.offset + i for i in codes]
         else:
-            ids = self.tokenizer.encode(row["answer"].strip(), add_special_tokens=False)
-        return inputs, torch.tensor([ids + [self.eos]], device=device)
+            ids = self.tokenizer.encode(row["answer"].strip(), add_special_tokens=False) + [self.eos]
+        return inputs, torch.tensor([ids], device=device)
 
     def validate_actions(self, codes):
         if (
