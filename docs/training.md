@@ -34,7 +34,7 @@ SFT 和 GRPO 都能直接把配置项 `data` 或命令行参数 `--data` 指向�
 | `data/chunk-000/file-000.parquet` | `index`、`episode_index`、`frame_index`、`timestamp`、`task_index`、`observation.state` 和 `action` |
 | `videos/observation.images.head/chunk-000/file-000.mp4` | 头部相机。左右腕对应 `observation.images.left_wrist` 和 `observation.images.right_wrist`。 |
 | [episode_000000/trajectory.jsonl](../examples/training/lerobot_v3/episode_000000/trajectory.jsonl) | 关闭右夹爪并确认，第 5 帧无需标注 |
-| [episode_000001/trajectory.jsonl](../examples/training/lerobot_v3/episode_000001/trajectory.jsonl) | 关闭左夹爪并确认，第 5 帧只标推理，动作来自 Parquet |
+| [episode_000001/trajectory.jsonl](../examples/training/lerobot_v3/episode_000001/trajectory.jsonl) | 关闭左夹爪并确认，第 5 帧主动说明动作，重放后从 Parquet 取动作 |
 
 每个 episode 提供一个标注文件。原始数据只读时，可设 `--trajectory-root /data/labels`，文件放在 `/data/labels/episode_000000/trajectory.jsonl` 等位置。任务文本按 `task_index` 查表，选中帧的任务发生变化时追加指令。临时改令可在该帧写 `instruction`。每行按任务内从 0 开始的 `frame_index` 严格递增，可跳号。可选的 `episode_index` 必须与目录一致。共享 MP4 按该 episode 在视频中的起始时间加本帧 `timestamp` 定位，图像在构造训练样本时解码。
 
@@ -54,23 +54,23 @@ SFT 和 GRPO 都能直接把配置项 `data` 或命令行参数 `--data` 指向�
 第一条任务为 `Close the right gripper and confirm.`，以下是 `episode_000000/trajectory.jsonl` 的全部内容。
 
 ```jsonl
-{"frame_index":0,"reasoning":"<think>Only the right gripper should close.</think>"}
+{"frame_index":0,"reasoning":"<think>Only the right gripper should close.</think>","answer":"I will close the right gripper.","replay_action":true}
 {"frame_index":10,"reasoning":"<think>The right gripper is closed.</think>","answer":"The right gripper is closed."}
 {"frame_index":15,"done":true}
 ```
 
 | 帧 | 训练目标 |
 | --- | --- |
-| 0 | 先结束推理回合，再重放第 0 帧的图像和状态，在新回合预测动作。动作来自第 5 至 9 帧的 `action`，右夹爪闭合量依次为 0.1、0.3、0.5、0.8、1。 |
+| 0 | 先推理并说明下一步，结束文本回合后重放第 0 帧的图像和状态，在新回合预测动作。动作来自第 5 至 9 帧的 `action`，右夹爪闭合量依次为 0.1、0.3、0.5、0.8、1。 |
 | 5 | 没有标注行，使用原生 `action` 第 10 至 14 帧构造动作块。 |
 | 10 | 观察到夹爪闭合，推理后直接回复 `answer`，该轮不再附加动作。 |
 | 15 | 单独输出任务完成标记。不能在此之后继续标注。 |
 
-第二条任务为 `Close the left gripper and confirm.`，以下是 `episode_000001/trajectory.jsonl` 的全部内容。第 5 帧观察到夹爪仍在闭合，先判断再重放这一帧，单独预测第 10 至 14 帧的动作。第 10 帧模拟用户关闭思考后提问。
+第二条任务为 `Close the left gripper and confirm.`，以下是 `episode_000001/trajectory.jsonl` 的全部内容。第 5 帧用空思考块加动作说明，随后重放这一帧，单独预测第 10 至 14 帧的动作。第 10 帧模拟用户关闭思考后提问。
 
 ```jsonl
 {"frame_index":0,"reasoning":"<think>Only the left gripper should close.</think>"}
-{"frame_index":5,"reasoning":"<think>The left gripper is still closing. Maintain the target.</think>"}
+{"frame_index":5,"answer":"I will keep closing the left gripper.","replay_action":true}
 {"frame_index":10,"instruction":"Is the left gripper closed?","enable_thinking":false,"answer":"The left gripper is closed."}
 {"frame_index":15,"done":true}
 ```
@@ -85,17 +85,20 @@ SFT 和 GRPO 都能直接把配置项 `data` 或命令行参数 `--data` 指向�
 | 需要选目标、决定抓取点、应对改令或切换子任务 | `reasoning` | 文本回合结束后重放同帧，另起动作回合 |
 | 闭爪后需要判断接触、空抓或滑落，随后重试或提起 | `reasoning` | 只用当帧已有证据。闭爪指令本身不能证明抓取成功 |
 | 只有判断，后续动作依赖新观测或该帧没有动作 | `reasoning` 和 `text_only: true` | 单独结束文本回合，跳过该帧动作采样 |
+| 自主说明接下来如何抓、交接或放置，紧接着在同一采集帧上执行 | `answer` 和 `replay_action: true`，有推理时加 `reasoning` | 文本回合先结束。重放图像和状态，另起动作回合 |
 | 用户询问进度、需要澄清目标、请求协助或要求完成后告知 | `reasoning` 和 `answer` | 同一文本回合先判断再回复，不生成动作 |
 | 有回复但没有推理内容 | `answer` | 默认生成空思考块后回复。只有操作员明确关闭思考时才加 `enable_thinking: false`，此时由输入预填空块，仅监督回复与结束符 |
 | 任务已确认完成 | 仅 `done: true` | 单独的任务完成标记。需要通知用户时先在较早的帧回复 |
 
-推荐写 `<think>判断</think>`。纯文本和旧版重复起始标签也会规范为一对标签。不要把模型的判断复制到 `answer`，只有面向用户的内容才填回复。普通纯动作任务可以保留空标注文件。每个采样间隔外的标注帧也会保留。`loss: false` 使该条记录展开的所有回合仅作为历史。
+推荐写 `<think>判断</think>`。纯文本和旧版重复起始标签也会规范为一对标签。`answer` 保存 `</think>` 之后的公开文本，包括主动叙述动作计划。没有用户提问也可能有 `answer`。空思考块可省略 `reasoning` 或填 `"<think></think>"`。不要据此关闭思考开关。
+
+为兼容已有标注，有 `answer` 时默认只生成文本。确认下一动作使用相同采集帧时，加 `replay_action: true`，此时不能再设 `text_only: true` 或 `enable_thinking: false`。单文件或可编辑目录还需同时提供实际动作块，原生数据则自动采样。没有 `answer` 时，单独的 `reasoning` 仍按原生采样规则重放。普通纯动作任务可以保留空标注文件。每个采样间隔外的标注帧也会保留。`loss: false` 使该条记录展开的所有回合仅作为历史。
 
 第一条轨迹实际有 5 个助手回合，第二条有 6 个。第一个样例的回合顺序如下，省略具体视觉和动作 token，换行由模板生成。
 
 | 回合 | 用户侧输入 | 助手侧输出 |
 | --- | --- | --- |
-| 1 | 第 0 帧观测和初始任务 | `<think>Only the right gripper should close.</think><\|im_end\|>` |
+| 1 | 第 0 帧观测和初始任务 | `<think>Only the right gripper should close.</think>I will close the right gripper.<\|im_end\|>` |
 | 2 | 重放第 0 帧观测，不重复任务或新指令 | 5 个动作码 |
 | 3 | 第 5 帧观测 | 5 个动作码 |
 | 4 | 第 10 帧观测 | `<think>The right gripper is closed.</think>The right gripper is closed.<\|im_end\|>` |
@@ -141,6 +144,24 @@ bash scripts/train_ora.sh --config configs/training/grpo_lora_a100_80g.json \
     --model outputs/v3-merged "${args[@]}" --output outputs/v3-grpo --max-steps 2
 python -m ora.training merge --model outputs/v3-merged --adapter outputs/v3-grpo/final --output outputs/v3-policy
 ```
+
+#### 官方仿真实测
+
+在 [Amazon-FAR/Ora](https://huggingface.co/spaces/Amazon-FAR/Ora) 的 `grab_specific_object_from_clutter` 场景中使用种子 0、`abc-sim`、`lockstep`，初始指令为 `grab the yogurt and place it in the box`。下表来自一次完整 MCAP 录制，编号从 0 开始。合成训练样例仅演示格式，与此录制分开。
+
+| 文本回合 turn_id | 当轮内容摘要 | 思考块 | 当轮 → 下一动作的 capture_seq | replay |
+| --- | --- | --- | --- | --- |
+| 0 | 计划用右手抓取 | 有内容 | 1 → 1 | 是 |
+| 7 | 下移、闭合并提起 | 空 | 7 → 7 | 是 |
+| 32 | 将酸奶移向左手 | 有内容 | 31 → 31 | 是 |
+| 36 | 左手抓稳再松开右手 | 有内容 | 34 → 34 | 是 |
+| 56 | 移至盒内并释放 | 空 | 53 → 53 | 是 |
+| 94 | 确认已在盒内，准备收臂 | 空 | 90 → 90 | 是 |
+| 277 | 回答用户询问酸奶的位置 | 有内容 | 273 → 274 | 否 |
+
+共 343 个路由回合，336 个动作回合和 7 个文本回合。7 次都有公开文本。前 6 次没有用户追问，下一次观测的 `capture_seq`、`frame_ref`、20 维状态均保持不变，且 `replay=true`。人工提问后的下一帧为新采集。本次观察不能推导所有任务或实时模式的固定触发条件。物体已经放进红盒，随后手动暂停，未观察到任务结束标记。
+
+复核时按 `/episode` 中的 `route.turn_id` 连接 `/policy/reasoning` 和 `action_chunk`。文本增量中起始路由标记已被消费，按 `</think>` 分出公开文本。检查 `/policy/observation` 的 `manual`、`observation_seq` 和时间顺序。本次普通观测 277 被拒绝，手动问答和较早动作都使用过观测号 275。仅凭相邻观测号不能判断重放，也不能把它直接当成 LeRobot 帧号。有关帧引用见[录制实现](../ora/playground/mcap_log.py)。
 
 ### 三路相机目录
 

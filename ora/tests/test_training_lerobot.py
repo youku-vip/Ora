@@ -58,7 +58,12 @@ def test_shared_video_and_parquet():
         turns, images = messages(row, ROOT, predict=len(steps) - 2)
         assert len(turns) == 2 * len(steps) - 3 and len(images) == 3 * (len(steps) - 1)
         assert turns[1]["reasoning_content"] == f"Only the {hand} gripper should close."
-        assert turns[1]["content"] == "" and turns[3]["is_action_turn"]
+        assert turns[1]["content"] == ("" if ep else "I will close the right gripper.")
+        assert turns[3]["is_action_turn"] and not steps[1]["answer"]
+        if ep:
+            assert turns[5]["reasoning_content"] == ""
+            assert turns[5]["content"] == "I will keep closing the left gripper."
+            assert turns[7]["is_action_turn"] and not steps[3]["answer"]
         assert row["task"] not in str(turns[2])
         assert turns[-1].get("enable_thinking", True) == (not ep)
         assert steps[-2]["answer"] not in str(turns)
@@ -115,6 +120,9 @@ def test_sparse_labels_override_native_actions(tmp_path):
 @pytest.mark.parametrize(
     "labels, error",
     [
+        ([dict(frame_index=0, answer="OK", replay_action=True, enable_thinking=False)], "replay_action"),
+        ([dict(frame_index=0, reasoning="Check", answer="OK", replay_action=True, text_only=True)], "replay_action"),
+        ([dict(frame_index=7, answer="Moving", replay_action=True)], "complete action window"),
         ([dict(frame_index=1), dict(frame_index=1)], "strictly increasing"),
         ([dict(frame_index=0, episode_index=1)], "episode_index"),
         ([dict(frame_index=16)], "outside"),

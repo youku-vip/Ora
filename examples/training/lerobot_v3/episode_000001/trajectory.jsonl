@@ -1,4 +1,4 @@
 {"frame_index":0,"reasoning":"<think>Only the left gripper should close.</think>"}
-{"frame_index":5,"reasoning":"<think>The left gripper is still closing. Maintain the target.</think>"}
+{"frame_index":5,"answer":"I will keep closing the left gripper.","replay_action":true}
 {"frame_index":10,"instruction":"Is the left gripper closed?","enable_thinking":false,"answer":"The left gripper is closed."}
 {"frame_index":15,"done":true}

@@ -23,6 +23,7 @@ class Step(BaseModel):
     reasoning: str | None = None
     answer: str = ""
     enable_thinking: bool = True
+    replay_action: bool = False
     actions: list[int] | None = None
     done: bool = False
     loss: bool = True
@@ -37,15 +38,19 @@ class Step(BaseModel):
                     self.reasoning = self.reasoning[len("<think>") : -len(end)].strip()
                     break
         if self.reasoning == "":
-            raise ValueError("Empty reasoning")
+            if not self.answer:
+                raise ValueError("Empty reasoning")
+            self.reasoning = None
+        if self.replay_action and (not self.answer or self.actions is None or not self.enable_thinking):
+            raise ValueError("replay_action requires an autonomous answer and a matching action")
         if not self.enable_thinking and (not self.answer or self.reasoning):
             raise ValueError("Direct replies require answer without reasoning")
         if self.done:
             if self.reasoning or self.answer or self.actions is not None:
                 raise ValueError("done must stand alone")
         elif self.actions is not None:
-            if self.answer:
-                raise ValueError("An answer and an action cannot share a turn")
+            if self.answer and not self.replay_action:
+                raise ValueError("Use replay_action=true to separate a public answer from a same-capture action")
         elif not self.answer and not self.reasoning:
             raise ValueError("Expected reasoning, answer, actions or done")
         if self.actions is not None and not self.actions:
@@ -82,11 +87,13 @@ class Episode(BaseModel):
         # Normalize source records once so SFT and GRPO see identical turns.
         turns = []
         for step in self.steps:
-            if step.reasoning and step.actions is not None:
-                turns.append(step.model_copy(update={"actions": None}))
+            if (step.reasoning or step.replay_action) and step.actions is not None:
+                turns.append(step.model_copy(update={"actions": None, "replay_action": False}))
                 if not (step.images or step.state_bins or step.observation):
                     raise ValueError("Action replay requires a robot observation")
-                step = step.model_copy(update={"reasoning": None, "instruction": ""})
+                step = step.model_copy(
+                    update={"reasoning": None, "answer": "", "instruction": "", "replay_action": False}
+                )
             turns.append(step)
         self.steps = turns
         return self

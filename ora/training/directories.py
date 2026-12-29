@@ -19,6 +19,7 @@ CAMERA_NAMES = get_robot_config(XDOF_EEF_ROT6D_CHUNK_EMBODIMENT_ID).camera_names
 
 ANNOTATION_FIELDS = {
     "enable_thinking",
+    "replay_action",
     "frame_index",
     "instruction",
     "reasoning",

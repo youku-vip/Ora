@@ -62,7 +62,13 @@ def _decisions(frames, labels, mode, stride):
             text_only and (not step.get("reasoning") or "actions" in step or "raw_actions" in step)
         ):
             raise ValueError("text_only requires reasoning without an action")
-        if not (text_only or step.get("done") or step.get("answer") or "actions" in step or "raw_actions" in step):
+        # Public narration can be followed by a lockstep replay. A manual
+        # chat response can instead be followed by a different capture.
+        replay = step.get("replay_action", False)
+        if replay and (text_only or not step.get("answer") or not step.get("enable_thinking", True)):
+            raise ValueError("replay_action requires an autonomous answer without text_only")
+        reply_only = step.get("answer") and not replay
+        if not (text_only or step.get("done") or reply_only or "actions" in step or "raw_actions" in step):
             if mode == "absolute-eef":
                 if index + 10 > size:
                     if index in labels:

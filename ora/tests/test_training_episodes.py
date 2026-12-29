@@ -300,3 +300,35 @@ def test_supervised_spans_match_deployment_router(episode, encoder):
         TurnKind.TEXT,
     ]
     assert spans[0] == [5, 9, 6, 4] and spans[-1] == [16]
+
+
+@pytest.mark.parametrize("reasoning", ["<think>start</think>", "<think>\n\n</think>", None])
+def test_narrated_action_replays_in_separate_turn(encoder, reasoning):
+    row = Episode.model_validate(
+        dict(
+            task="start",
+            steps=[
+                dict(
+                    frame_index=7,
+                    observation="observed",
+                    reasoning=reasoning,
+                    answer="later",
+                    replay_action=True,
+                    actions=[0, 1, 0, 1, 0],
+                )
+            ],
+        )
+    ).model_dump(exclude_none=True)
+    ds = Prompts([row], encoder)
+    assert len(ds) == 2
+    assert "later" not in str(ds[0]["prompt"])
+    assert ds[1]["prompt"][1]["content"] == "later"
+    assert ds[1]["prompt"][2]["content"][-1]["text"] == "observed"
+    assert [s["frame_index"] for s in row["steps"]] == [7, 7]
+    tokens = [5] + ([9] if reasoning == "<think>start</think>" else []) + [6, 12, 4]
+    action = [14, 15, 14, 15, 14]
+    labels = SupervisedCollator(encoder, 128)([row])["labels"][0]
+    assert labels[labels != -100].tolist() == tokens + action
+    reward = reward_adapter(encoder, ds, default_reward)
+    assert reward([tokens, action + [4]], [0, 1]) == [1.0, 1.0]
+    assert reward([tokens, action + [4]], [1, 0]) == [0.0, 0.0]
