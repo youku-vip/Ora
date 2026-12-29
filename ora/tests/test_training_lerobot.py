@@ -273,3 +273,54 @@ def test_invalid_replay(tmp_path, label, error):
     write_labels(tmp_path, [dict(frame_index=0, **label)])
     with pytest.raises(ValueError, match=error):
         read_rows(ROOT, ROOT, trajectory_root=tmp_path)
+
+
+@pytest.mark.parametrize("fps", [5, 10, 15, 20, 30, 50, 60])
+def test_native_rate_preserves_frame_offsets(tmp_path, fps):
+    av = pytest.importorskip("av")
+    root = tmp_path / "native"
+    shutil.copytree(ROOT, root)
+    info_path = root / "meta/info.json"
+    info = json.loads(info_path.read_text())
+    info["fps"] = fps
+    info_path.write_text(json.dumps(info))
+    # Two 16-frame episodes share each camera stream. Encode one frame per control tick.
+    for video in root.rglob("*.mp4"):
+        with av.open(str(video), "w") as output:
+            stream = output.add_stream("mpeg4", rate=fps)
+            stream.width = stream.height = 64
+            for i in range(32):
+                frame = av.VideoFrame.from_ndarray(np.full((64, 64, 3), i * 7, dtype=np.uint8), format="rgb24")
+                output.mux(stream.encode(frame))
+            output.mux(stream.encode())
+
+    meta_path = root / "meta/episodes/chunk-000/file-000.parquet"
+    meta = pq.read_table(meta_path)
+    for name in meta.column_names:
+        if name.endswith(("/from_timestamp", "/to_timestamp")):
+            start = 16 if name.endswith("/to_timestamp") else 0
+            meta = meta.set_column(meta.column_names.index(name), name, [[start / fps, (start + 16) / fps]])
+    pq.write_table(meta, meta_path)
+    path = root / "data/chunk-000/file-000.parquet"
+    data = pq.read_table(path)
+    data = data.set_column(data.column_names.index("timestamp"), "timestamp", [[i / fps for i in range(16)] * 2])
+    actions_by_frame = data["action"].to_pylist()
+    for i, target in enumerate(actions_by_frame):
+        target[19] = i / 100
+    pq.write_table(data.set_column(data.column_names.index("action"), "action", [actions_by_frame]), path)
+    write_labels(root, [dict(frame_index=1, answer="Moving"), dict(frame_index=7, done=True)])
+    for ep, row in enumerate(read_rows(root, ROOT, "raw", stride=3)):
+        steps = row["steps"]
+        assert [s["frame_index"] for s in steps] == [0, 1, 1, 3, 6, 7]
+        _, images = messages(row, root)
+        for i, step in enumerate(steps):
+            anchor = ep * 16 + step["frame_index"]
+            assert np.asarray(images[i * 3]).mean() == pytest.approx(anchor * 7, abs=4)
+            if "actions" in step:
+                assert step["actions"] == list(range(anchor + 5, anchor + 10))
+
+
+@pytest.mark.parametrize("fps", [None, False, 0, -10, "10", float("inf"), float("nan")])
+def test_invalid_recording_rate(fps):
+    with pytest.raises(ValueError, match="fps"):
+        lerobot.recording_fps({"fps": fps})

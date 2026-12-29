@@ -6,7 +6,7 @@ from typing import get_args
 
 from .config import ReplaySettings, TurnSource, infer_source
 from .directories import ANNOTATION_FIELDS, CAMERA_NAMES, CAMERAS, _records, _state_encoder
-from .export_lerobot import relative_chunk
+from .export_lerobot import ACTION_OFFSETS, recording_fps, relative_chunk
 
 DEFAULT_KEYS = tuple(f"observation.images.{name}" for name in CAMERAS)
 LABELS = ANNOTATION_FIELDS | {"text_only"}
@@ -88,14 +88,14 @@ def _decisions(frames, labels, mode, stride, settings, tasks):
             step.setdefault("source", "task_prompt")
         if _needs_native_action(step, settings, mode):
             if mode == "absolute-eef":
-                if index + 10 > size:
+                if index + ACTION_OFFSETS[-1] >= size:
                     if index in labels:
                         raise ValueError(
                             f"Frame {index} has no complete action window. Supply an explicit target "
                             "or set replay_action=false for text without a following action."
                         )
                     continue
-                goals = [f["action"] for f in frames[index + 5 : index + 10]]
+                goals = [frames[index + offset]["action"] for offset in ACTION_OFFSETS]
                 step["raw_actions"] = relative_chunk(frame["observation.state"], goals)
             elif mode == "raw":
                 step["raw_actions"] = frame["action"]
@@ -130,8 +130,7 @@ def native_records(
         action_format = layouts.get(shape, "sidecar")
     if action_format != "sidecar" and action_format != layouts.get(shape):
         raise ValueError(f"Action shape {shape} does not match {action_format}")
-    if action_format == "absolute-eef" and info["fps"] != 30:
-        raise ValueError("absolute-eef expects 30 Hz. Use sidecar for explicitly annotated chunks")
+    fps = recording_fps(info)
     if stride is None:
         stride = 5 if action_format == "absolute-eef" else 1
     if stride < 1:
@@ -180,7 +179,7 @@ def native_records(
                     if len(state) != 20:
                         raise ValueError("Expected 20D absolute EEF observation.state")
                     step["state_bins"] = encode(state)
-                    step["images"] = _images(sources, frame["timestamp"], offset + i, info["fps"])
+                    step["images"] = _images(sources, frame["timestamp"], offset + i, fps)
                     steps.append(step)
             except ValueError as exc:
                 raise ValueError(f"{sidecar}: {exc}") from exc

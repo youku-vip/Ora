@@ -130,6 +130,12 @@ The [runnable synthetic dataset](examples/training/lerobot_v3) contains two epis
 
 Keep all actions in the LeRobot `action` column. Omit both `raw_actions` and `actions` from the annotations. With `--action-input raw`, the loader builds the unnormalized chunks in memory and encodes them with the checkpoint's frozen FSQ codec.
 
+##### Native control frequency
+
+SFT, GRPO and the optional exporter use the positive recording rate in `meta/info.json`. For `absolute-eef`, each row must correspond to one control tick. At every rate, observation `t` predicts the five original actions at `t+5` through `t+9`, without interpolation or resampling. At 10 Hz, frame 40 predicts frames 45–49 (0.5–0.9 s ahead). At 30 Hz the same offsets span 0.167–0.300 s. Keep video timestamps and action rows synchronized. Do not relabel a 30 Hz recording as 10 Hz.
+
+`lerobot_stride` selects observation frames only. Replay keeps the same anchor. No frequency token is added, so match the deployment control rate to the demonstrations and validate action accuracy when changing rates. This training option does not change the inference scheduler.
+
 ##### Automatic replay for SFT and GRPO
 
 The [red cup example](examples/training/lerobot_v3_cup) includes 301 synthetic frames at 30 Hz, three MP4 streams, metadata, states and actions. Its complete [trajectory.jsonl](examples/training/lerobot_v3_cup/episode_000000/trajectory.jsonl) is below. The task in Parquet is “将桌面右侧的红色杯子放入收纳盒。”
@@ -150,7 +156,7 @@ The [red cup example](examples/training/lerobot_v3_cup) includes 301 synthetic f
 | 180 | `user_chat` | Answer the new question once, resume at the next sampled observation |
 | 300 | No text decision | Task completion only |
 
-Merge these fields into any of the four A100 training presets. With this stride the example produces 15 decisions, including five ordinary actions at frames 30, 60, 150, 210 and 270. This sparse setting is for checking the example. The default stride for 30 Hz absolute targets is 5.
+Merge these fields into any of the four A100 training presets. With this stride the example produces 15 decisions, including five ordinary actions at frames 30, 60, 150, 210 and 270. This sparse setting is for checking the example. The default stride for absolute targets is 5.
 
 ```json
 {
@@ -220,7 +226,7 @@ In a [recorded lockstep run](docs/training.md#官方仿真实测) of the yogurt 
 
 Use the frame on which evidence was available. A close command alone cannot establish a successful grasp. Keep a later action on its own frame if it depends on a new observation. The two synthetic episodes produce five and six training turns respectively.
 
-For both commands below, use `--data examples/training/lerobot_v3 --lerobot-action-format absolute-eef --lerobot-stride 5 --action-input raw --image-max-pixels 65536 --max-length 2048` in place of the data and image flags. This mode requires 30 Hz, 20D bimanual end-effector states and absolute action targets. It builds actions from frames `t+5` through `t+9` relative to the measured pose at `t`. Annotations between stride positions are always included. See the [native training guide](docs/training.md#lerobot-v30) for camera mapping, pre-chunked actions, code-only labels, and sampling limits.
+For both commands below, use `--data examples/training/lerobot_v3 --lerobot-action-format absolute-eef --lerobot-stride 5 --action-input raw --image-max-pixels 65536 --max-length 2048` in place of the data and image flags. This mode requires 20D bimanual end-effector states and absolute action targets. It builds actions from frames `t+5` through `t+9` relative to the measured pose at `t`. Annotations between stride positions are always included. See the [native training guide](docs/training.md#lerobot-v30) for camera mapping, pre-chunked actions, code-only labels, and sampling limits.
 
 #### Three-camera episode directories
 

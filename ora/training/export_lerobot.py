@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -11,6 +12,17 @@ from PIL import Image
 from ora.utils.math_utils import rot6d_to_rotmat, rotmat_to_rot6d
 
 CAMERAS = ("head", "left_wrist", "right_wrist")
+
+
+# Native control ticks, independent of recording frequency and observation stride.
+ACTION_OFFSETS = range(5, 10)
+
+
+def recording_fps(info):
+    fps = info.get("fps")
+    if type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0:
+        raise ValueError("meta/info.json fps must be a finite positive number")
+    return fps
 
 
 def relative_chunk(state, targets):
@@ -30,7 +42,7 @@ def export_episode(dataset, folder, episode, keys, action_format, stride):
     bounds = dataset.meta.episodes[episode]
     start, end = bounds["dataset_from_index"], bounds["dataset_to_index"]
     # Drop incomplete future windows before decoding images. Never copy padding into labels.
-    stop = end - 9 if action_format == "absolute-eef" else end
+    stop = end - ACTION_OFFSETS[-1] if action_format == "absolute-eef" else end
     if stop <= start:
         raise ValueError(f"Episode {episode} is too short for a complete target")
     folder.mkdir()
@@ -107,15 +119,17 @@ def main():
     if len(set(args.camera_keys)) != 3 or not set(args.camera_keys) <= info["features"].keys():
         parser.error("Supply three distinct --camera-keys in head, left wrist, right wrist order")
     absolute = args.action_format == "absolute-eef"
-    if absolute and info["fps"] != 30:
-        parser.error("absolute-eef expects a 30 Hz recording")
+    try:
+        fps = recording_fps(info)
+    except ValueError as exc:
+        parser.error(str(exc))
     stride = args.stride if args.stride is not None else (5 if absolute else 1)
     if stride < 1:
         parser.error("--stride must be positive")
 
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
-    offsets = {"action": [i / 30 for i in range(5, 10)]} if absolute else None
+    offsets = {"action": [i / fps for i in ACTION_OFFSETS]} if absolute else None
     dataset = LeRobotDataset(
         repo_id=f"local/{args.root.resolve().name}", root=args.root, delta_timestamps=offsets, video_backend="pyav"
     )
