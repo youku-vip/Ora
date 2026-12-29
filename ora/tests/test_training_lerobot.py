@@ -1,6 +1,7 @@
 """Native LeRobot v3 data and sparse Ora annotations, without the LeRobot runtime."""
 
 import json
+import shutil
 from io import BytesIO
 from pathlib import Path
 
@@ -62,6 +63,33 @@ def test_shared_video_and_parquet():
             rgb = np.asarray(image).mean(axis=(0, 1))
             assert rgb.argmax() == i % 3
             assert rgb.mean() == pytest.approx(30 + ep * 85 + (i // 3) * 15 + 65 / 3, abs=3)
+
+
+def test_sample_uses_only_parquet_actions(tmp_path):
+    root = tmp_path / "native"
+    shutil.copytree(ROOT, root)
+    for path in root.glob("episode_*/trajectory.jsonl"):
+        for line in path.read_text().splitlines():
+            assert {"actions", "raw_actions"}.isdisjoint(json.loads(line))
+
+    # Change only the native targets, leaving measured poses and annotations intact.
+    path = root / "data/chunk-000/file-000.parquet"
+    data = pq.read_table(path)
+    targets = data["action"].to_pylist()
+    for i in range(len(targets)):
+        targets[i][19] = i / 100
+    field = data.schema.field("action")
+    pq.write_table(
+        data.set_column(data.schema.get_field_index("action"), field, pa.array(targets, type=field.type)), path
+    )
+
+    rows = read_rows(root, ROOT, "raw", action_format="absolute-eef", stride=5)
+    for ep, row in enumerate(rows):
+        first, second, reply, done = row["steps"]
+        start = ep * 16
+        assert first["actions"] == list(range(start + 5, start + 10))
+        assert second["actions"] == list(range(start + 10, start + 15))
+        assert "actions" not in reply and "actions" not in done
 
 
 def test_sparse_labels_override_native_actions(tmp_path):
@@ -137,8 +165,6 @@ def test_native_settings(mode, tmp_path):
 
 @pytest.mark.parametrize("layout", ["codes", "raw"])
 def test_prechunked_parquet(tmp_path, layout):
-    import shutil
-
     root = tmp_path / "data"
     shutil.copytree(ROOT, root)
     info_path = root / "meta/info.json"

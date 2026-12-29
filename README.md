@@ -128,15 +128,17 @@ Point `--data` at the directory containing `meta/info.json`. SFT and GRPO read l
 
 The [runnable synthetic dataset](examples/training/lerobot_v3) contains two episodes in shared files. Each episode adds one Ora annotation file, `episode_{episode_index:06d}/trajectory.jsonl`. To keep the dataset read-only, set `--trajectory-root /path/to/labels` and put the same episode folders there. Use increasing **episode-local** `frame_index` values. The task comes from `meta/tasks.parquet`.
 
+Keep all actions in the LeRobot `action` column. Omit both `raw_actions` and `actions` from the annotations. With `--action-input raw`, the loader builds the unnormalized chunks in memory and encodes them with the checkpoint's frozen FSQ codec.
+
 Complete [episode 0 annotations](examples/training/lerobot_v3/episode_000000/trajectory.jsonl) for “Close the right gripper and confirm.”
 
 ```jsonl
-{"frame_index":0,"reasoning":"<think>Only the right gripper should close.</think>","raw_actions":[[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0.1],[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0.3],[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0.5],[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0.8],[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,1]]}
+{"frame_index":0,"reasoning":"<think>Only the right gripper should close.</think>"}
 {"frame_index":10,"reasoning":"<think>The right gripper is closed.</think>","answer":"The right gripper is closed."}
 {"frame_index":15,"done":true}
 ```
 
-Frame 0 uses the explicit 5×20 chunk. Frame 5 gets its action from Parquet automatically. Frame 10 pairs reasoning with a reply and frame 15 ends the task. [Episode 1](examples/training/lerobot_v3/episode_000001/trajectory.jsonl) shows how to annotate just the reasoning at a frame with a native action. The template emits exactly one `<think>…</think>` pair immediately followed by the reply or action in that same turn.
+Frame 0 pairs reasoning with the action targets from local frames 5–9. Frame 5 has no annotation and uses targets from frames 10–14. Frame 10 pairs reasoning with a reply and frame 15 ends the task. [Episode 1](examples/training/lerobot_v3/episode_000001/trajectory.jsonl) shows how to annotate just the reasoning at a frame with a native action. The template emits exactly one `<think>…</think>` pair immediately followed by the reply or action in that same turn.
 
 For both commands below, use `--data examples/training/lerobot_v3 --lerobot-action-format absolute-eef --lerobot-stride 5 --action-input raw --image-max-pixels 65536` in place of the data and image flags. This mode requires 30 Hz, 20D bimanual end-effector states and absolute action targets. It builds actions from frames `t+5` through `t+9` relative to the measured pose at `t`. Annotations between stride positions are always included. See the [native training guide](docs/training.md#lerobot-v30) for camera mapping, pre-chunked actions, code-only labels, and sampling limits.
 

@@ -33,25 +33,47 @@ SFT 和 GRPO 都能直接把配置项 `data` 或命令行参数 `--data` 指向�
 | `meta/tasks.parquet`、`meta/episodes/chunk-000/file-000.parquet` | 任务文本、各 episode 的索引范围、分片编号和视频起止时间 |
 | `data/chunk-000/file-000.parquet` | `index`、`episode_index`、`frame_index`、`timestamp`、`task_index`、`observation.state` 和 `action` |
 | `videos/observation.images.head/chunk-000/file-000.mp4` | 头部相机。左右腕对应 `observation.images.left_wrist` 和 `observation.images.right_wrist`。 |
-| [episode_000000/trajectory.jsonl](../examples/training/lerobot_v3/episode_000000/trajectory.jsonl) | 关闭右夹爪并确认，首帧显式指定动作 |
+| [episode_000000/trajectory.jsonl](../examples/training/lerobot_v3/episode_000000/trajectory.jsonl) | 关闭右夹爪并确认，第 5 帧无需标注 |
 | [episode_000001/trajectory.jsonl](../examples/training/lerobot_v3/episode_000001/trajectory.jsonl) | 关闭左夹爪并确认，第 5 帧只标推理，动作来自 Parquet |
 
 每个 episode 提供一个标注文件。原始数据只读时，可设 `--trajectory-root /data/labels`，文件放在 `/data/labels/episode_000000/trajectory.jsonl` 等位置。任务文本按 `task_index` 查表，选中帧的任务发生变化时追加指令。临时改令可在该帧写 `instruction`。每行按任务内从 0 开始的 `frame_index` 严格递增，可跳号。可选的 `episode_index` 必须与目录一致。共享 MP4 按该 episode 在视频中的起始时间加本帧 `timestamp` 定位，图像在构造训练样本时解码。
 
-第一条任务的完整标注如下，每个 JSON 对象占一行。
+**所有动作均从 LeRobot 的 `action` 列采样。** 两个标注文件都省略 `raw_actions` 和 `actions`。`action_input: "raw"` 表示加载器在内存中构造未归一化的动作块，再用检查点的 FSQ 编码，无需把动作写入 JSONL。
+
+例如，下表为第一个任务第 5 帧的 Parquet 数据，浮点数已四舍五入。第二个任务的 `frame_index` 重新从 0 开始，使用独立的历史上下文。
+
+| 列 | 示例值 |
+| --- | --- |
+| `index`、`episode_index`、`frame_index` | `5`、`0`、`5` |
+| `timestamp`、`task_index` | `0.166667` 秒、`0` |
+| `observation.state` | `[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0.1]` |
+| `action` | `[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0.1]` |
+
+合成样例里两列的数值恰好相同。真实数据应分别记录实测状态和控制目标。
+
+第一条任务为 `Close the right gripper and confirm.`，以下是 `episode_000000/trajectory.jsonl` 的全部内容。
 
 ```jsonl
-{"frame_index":0,"reasoning":"<think>Only the right gripper should close.</think>","raw_actions":[[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0.1],[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0.3],[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0.5],[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0.8],[0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,1]]}
+{"frame_index":0,"reasoning":"<think>Only the right gripper should close.</think>"}
 {"frame_index":10,"reasoning":"<think>The right gripper is closed.</think>","answer":"The right gripper is closed."}
 {"frame_index":15,"done":true}
 ```
 
 | 帧 | 训练目标 |
 | --- | --- |
-| 0 | 推理后直接输出显式 `raw_actions`。五行中的右夹爪闭合量从 0.1 增至 1。 |
+| 0 | 推理后直接输出动作。动作来自第 5 至 9 帧的 `action`，右夹爪闭合量依次为 0.1、0.3、0.5、0.8、1。 |
 | 5 | 没有标注行，使用原生 `action` 第 10 至 14 帧构造动作块。 |
 | 10 | 观察到夹爪闭合，推理后直接回复 `answer`，该轮不再附加动作。 |
 | 15 | 单独输出任务完成标记。不能在此之后继续标注。 |
+
+第二条任务为 `Close the left gripper and confirm.`，以下是 `episode_000001/trajectory.jsonl` 的全部内容。第 5 帧也有推理，随后直接输出由该任务第 10 至 14 帧构造的动作。
+
+```jsonl
+{"frame_index":0,"reasoning":"<think>Only the left gripper should close.</think>"}
+{"frame_index":5,"reasoning":"<think>Maintain the left grip.</think>"}
+{"frame_index":10,"reasoning":"<think>The left gripper is closed.</think>","answer":"The left gripper is closed."}
+{"frame_index":15,"done":true}
+```
 
 推荐写 `<think>判断</think>`。加载器也接受纯文本或重复起始标签 `<think>判断<think>`，由模板统一渲染一对标签。推理与回复或动作在同一条助手消息中。只有当本帧能从原生数据生成动作时，才可只标推理。普通采样点无需逐行标注。纯动作任务可保留空标注文件，前提是能生成有效动作。标注帧即使不在采样点上也会保留，`loss: false` 可将该帧仅用作历史。
 
