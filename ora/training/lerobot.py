@@ -2,6 +2,7 @@
 
 import json
 from functools import lru_cache
+from random import Random
 from typing import get_args
 
 from .config import ReplaySettings, TurnSource, infer_source
@@ -70,14 +71,56 @@ def _needs_native_action(step, settings, mode):
     return not paired and not step.get("done") and (not text or replay)
 
 
-def _decisions(frames, labels, mode, stride, settings, tasks):
+def sampling_offset(strategy, seed, episode, epoch, stride):
+    """Independent of process order, worker rank and previous RNG calls."""
+    if strategy == "fixed" or stride == 1:
+        return 0
+    if strategy == "random":
+        return Random(f"{seed}:{episode}:{epoch}:random").randrange(stride)
+    if strategy != "cycle":
+        raise ValueError(f"Unknown sampling strategy: {strategy}")
+    cycle, position = divmod(epoch, stride)
+    offsets = list(range(stride))
+    rng = Random(f"{seed}:{episode}:{cycle}:cycle")
+    if cycle == 0:
+        # Keep the first pass compatible with existing one-epoch runs.
+        offsets[1:] = rng.sample(offsets[1:], stride - 1)
+    else:
+        rng.shuffle(offsets)
+    return offsets[position]
+
+
+def _align_labels(frames, labels, shift, stop):
+    """Move autonomous reasoning as a unit. Never pass another event or task boundary."""
+    if not shift:
+        return labels
+    aligned = {}
+    indexes = list(labels)
+    for i, following in zip(indexes, indexes[1:] + [len(frames)], strict=True):
+        label = labels[i]
+        target = i + shift
+        if (
+            label.get("reasoning")
+            and not label.get("instruction")
+            and label.get("source", "autonomous") == "autonomous"
+            and not any(k in label for k in ("actions", "raw_actions", "done"))
+            and target < min(stop, following)
+            and all(frames[j]["task_index"] == frames[i]["task_index"] for j in range(i + 1, target + 1))
+        ):
+            aligned[target] = dict(label, frame_index=target)
+        else:
+            aligned[i] = label
+    return aligned
+
+
+def _decisions(frames, labels, mode, stride, settings, tasks, shift=0):
     """Include every annotated frame even when it is off the regular action grid."""
     size = len(frames)
     if any(index >= size for index in labels):
         raise ValueError("trajectory frame_index is outside the episode")
     previous = tasks[frames[0]["task_index"]]
     for index, frame in enumerate(frames):
-        if index not in labels and (mode == "sidecar" or index % stride):
+        if index not in labels and (mode == "sidecar" or index % stride != shift):
             continue
         step = labels.get(index, {"frame_index": index}).copy()
         if extra := step.keys() - LABELS:
@@ -112,7 +155,18 @@ def _decisions(frames, labels, mode, stride, settings, tasks):
 
 
 def native_records(
-    root, model_dir, *, trajectory_root=None, action_format="auto", stride=None, camera_keys=None, **replay_options
+    root,
+    model_dir,
+    *,
+    trajectory_root=None,
+    action_format="auto",
+    stride=None,
+    camera_keys=None,
+    sampling_strategy="cycle",
+    sampling_seed=42,
+    epoch=0,
+    prompt_padding=None,
+    **replay_options,
 ):
     import pyarrow.parquet as pq
 
@@ -173,7 +227,26 @@ def native_records(
             steps = []
             task = tasks[frames[0]["task_index"]]
             try:
-                for i, step in _decisions(frames, labels, action_format, stride, settings, tasks):
+                shift = 0
+                if action_format != "sidecar" and stride > 1 and sampling_strategy != "fixed":
+                    stop = len(frames) - (ACTION_OFFSETS[-1] if action_format == "absolute-eef" else 0)
+                    stop = min([stop] + [i for i, label in labels.items() if label.get("done")])
+                    shift = sampling_offset(sampling_strategy, sampling_seed, ep, epoch, stride)
+                    if shift >= stop and not labels:
+                        shift = 0
+                    if prompt_padding is not None:
+                        # TRL caches dataset length. Only the number of non-annotated
+                        # action anchors varies; each annotation always appears once.
+                        def regular_count(delta):
+                            events = _align_labels(frames, labels, delta, stop)
+                            return len(range(delta, stop, stride)) - sum(
+                                i < stop and i % stride == delta for i in events
+                            )
+
+                        maximum = max(regular_count(d) for d in range(min(stride, max(1, stop))))
+                        prompt_padding.append(maximum - regular_count(shift))
+                    labels = _align_labels(frames, labels, shift, stop)
+                for i, step in _decisions(frames, labels, action_format, stride, settings, tasks, shift):
                     frame = frames[i]
                     state = frame["observation.state"]
                     if len(state) != 20:

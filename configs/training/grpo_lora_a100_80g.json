@@ -3,6 +3,8 @@
   "model": "/data/Ora-BF16",
   "data": "/data/grpo.jsonl",
   "output": "outputs/grpo_lora",
+  "lerobot_sampling_strategy": "cycle",
+  "lerobot_sampling_seed": 42,
   "replay_policy": "auto",
   "replay_autonomous_text": true,
   "replay_user_reply": false,

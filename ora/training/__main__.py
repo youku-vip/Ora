@@ -3,9 +3,10 @@
 import importlib
 import os
 from math import gcd
+from random import Random
 
 import torch
-from transformers import AutoProcessor, set_seed
+from transformers import AutoProcessor, TrainerCallback, set_seed
 from trl import GRPOConfig, SFTConfig, SFTTrainer
 
 from .config import TrainingConfig, parse_args
@@ -86,21 +87,65 @@ def make_trainer(a: TrainingConfig, world: int):
     return trainer
 
 
-def _build_trainer(a: TrainingConfig, world: int):
-    common = training_options(a, world)
-    full = not a.use_lora
-    rows = read_rows(
+def _training_rows(a, epoch, padding):
+    return read_rows(
         a.data,
         a.model,
         a.action_input,
         trajectory_root=a.trajectory_root,
         action_format=a.lerobot_action_format,
         stride=a.lerobot_stride,
+        sampling_strategy=a.lerobot_sampling_strategy,
+        sampling_seed=a.lerobot_sampling_seed,
+        epoch=epoch,
+        prompt_padding=padding if a.mode == "grpo" else None,
         replay_policy=a.replay_policy,
         replay_autonomous_text=a.replay_autonomous_text,
         replay_user_reply=a.replay_user_reply,
         camera_keys=a.lerobot_camera_keys,
     )
+
+
+def _pad_prompts(dataset, count, seed, epoch):
+    if count:
+        original = dataset.targets.copy()
+        rng = Random(f"{seed}:{epoch}:padding")
+        while count:
+            extra = rng.sample(original, min(count, len(original)))
+            dataset.targets.extend(extra)
+            count -= len(extra)
+
+
+class SamplingEpoch(TrainerCallback):
+    """Refresh the dataset in place before the Trainer constructs its epoch iterator."""
+
+    def __init__(self, config, dataset):
+        self.config = config
+        self.dataset = dataset
+        self.epoch = 0
+
+    def on_epoch_begin(self, args, state, control, **kwargs):
+        epoch = int(state.epoch or 0)
+        if epoch == self.epoch:
+            return
+        padding = []
+        rows = _training_rows(self.config, epoch, padding)
+        if self.config.mode == "grpo":
+            updated = Prompts(rows, self.dataset.encoder)
+            _pad_prompts(updated, sum(padding), self.config.lerobot_sampling_seed, epoch)
+            if len(updated) != len(self.dataset):
+                raise ValueError("GRPO prompt count changed across epochs")
+            self.dataset.rows, self.dataset.targets = updated.rows, updated.targets
+        else:
+            self.dataset[:] = rows
+        self.epoch = epoch
+
+
+def _build_trainer(a: TrainingConfig, world: int):
+    common = training_options(a, world)
+    full = not a.use_lora
+    padding = []
+    rows = _training_rows(a, 0, padding)
     if common.get("fsdp") and len(set(vision_usage(rows, a.mode))) > 1:
         raise ValueError("For FSDP use an all-image or all-text dataset per run")
     processor = AutoProcessor.from_pretrained(a.model)
@@ -124,6 +169,7 @@ def _build_trainer(a: TrainingConfig, world: int):
         steps = a.group_size // gcd(a.group_size, global_batch)
         if len(dataset) < global_batch * steps // a.group_size:
             raise ValueError("Provide at least one global generation batch of distinct prompts")
+        _pad_prompts(dataset, sum(padding), a.lerobot_sampling_seed, 0)
         config = GRPOConfig(
             **common,
             num_generations=a.group_size,
@@ -151,6 +197,8 @@ def _build_trainer(a: TrainingConfig, world: int):
     dtype = torch.float32 if full or not common["bf16"] else torch.bfloat16
     model = load_policy(a.model, dtype)
     kwargs = dict(model=model, args=config, processing_class=processor, peft_config=peft)
+    if (a.data / "meta/info.json").is_file() and a.lerobot_sampling_strategy != "fixed":
+        kwargs["callbacks"] = [SamplingEpoch(a, dataset if a.mode == "grpo" else rows)]
     if a.mode == "grpo":
         trainer = OraGRPOTrainer(**kwargs, train_dataset=dataset, reward_funcs=reward_adapter(encoder, dataset, reward))
         trainer.ora_max_length = a.max_length

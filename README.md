@@ -136,6 +136,31 @@ SFT, GRPO and the optional exporter use the positive recording rate in `meta/inf
 
 `lerobot_stride` selects observation frames only. Replay keeps the same anchor. No frequency token is added, so match the deployment control rate to the demonstrations and validate action accuracy when changing rates. This training option does not change the inference scheduler.
 
+##### Temporal sampling across epochs
+
+Merge these fields into an SFT or GRPO preset for native LeRobot input. The four A100 presets default to `cycle` and one epoch. Set `epochs` to at least the stride for a full cycle and ensure `max_steps` does not cut it short.
+
+```json
+{
+  "lerobot_stride": 5,
+  "lerobot_sampling_strategy": "cycle",
+  "lerobot_sampling_seed": 42,
+  "epochs": 5
+}
+```
+
+| Strategy | Regular observation frames in each episode |
+| --- | --- |
+| `fixed` | Always 0, 5, 10, … for stride 5. Use for exact annotation timing. |
+| `random` | Draw an offset in [0, stride) per episode and epoch. Repeats are possible. |
+| `cycle` (default) | Visit each offset once per stride-length cycle. Start at 0 in the first epoch, then shuffle the remaining offsets. Shuffle each subsequent cycle independently. |
+
+Override JSON with `--lerobot-sampling-strategy random --lerobot-sampling-seed 7`. Offsets change at epoch boundaries, independent of rank and minibatch order. Stride 1, sidecar-only data and non-native inputs retain their timing.
+
+All annotations are retained once in the episode. Autonomous `reasoning` moves forward by the episode offset together with its answer and replay settings. At offset 1, reasoning on frame 130 uses frame 131's cameras and state. Its replay targets frames 136–140. At offset 4, the regular grid includes 129 and 134, and the reasoning moves to 134. Off-grid annotations are included too. User instructions, answer-only annotations, explicit action blocks and completion stay at their original frames. If shifting would reach the next annotation, cross a task change or exceed the valid action window, the event stays in place. Check that the judgment is still valid on later images, especially at contact.
+
+Each epoch reloads the selected native rows. Allow context headroom for changes in turn count. TRL caches the GRPO sampler length, so shorter passes repeat seeded prompt indices to match the sum of per-episode maximum counts. This does not duplicate turns inside the history. No future action is padded or interpolated.
+
 ##### Automatic replay for SFT and GRPO
 
 The [red cup example](examples/training/lerobot_v3_cup) includes 301 synthetic frames at 30 Hz, three MP4 streams, metadata, states and actions. Its complete [trajectory.jsonl](examples/training/lerobot_v3_cup/episode_000000/trajectory.jsonl) is below. The task in Parquet is “将桌面右侧的红色杯子放入收纳盒。”

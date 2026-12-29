@@ -324,3 +324,126 @@ def test_native_rate_preserves_frame_offsets(tmp_path, fps):
 def test_invalid_recording_rate(fps):
     with pytest.raises(ValueError, match="fps"):
         lerobot.recording_fps({"fps": fps})
+
+
+def test_offset_schedule():
+    offset = lerobot.sampling_offset
+    for episode in (0, 1):
+        assert {offset("fixed", 42, episode, e, 5) for e in range(10)} == {0}
+        assert offset("cycle", 42, episode, 0, 5) == 0
+        for start in (0, 5, 10):
+            assert sorted(offset("cycle", 42, episode, e, 5) for e in range(start, start + 5)) == list(range(5))
+
+    def sequence(seed, episode):
+        return [offset("random", seed, episode, e, 5) for e in range(20)]
+
+    assert sequence(42, 0) == sequence(42, 0)
+    assert sequence(42, 0) != sequence(43, 0)
+    assert sequence(42, 0) != sequence(42, 1)
+    assert set(sequence(42, 0)) <= set(range(5))
+
+
+@pytest.mark.parametrize("strategy", ["fixed", "cycle", "random"])
+def test_reasoning_tracks_observation_and_future_actions(tmp_path, strategy):
+    write_labels(
+        tmp_path,
+        [
+            dict(frame_index=0, reasoning="<think>Grip</think>", answer="Closing"),
+            dict(frame_index=5, instruction="Status?", reasoning="Look", answer="Busy"),
+            dict(frame_index=6, reasoning="Lift"),
+            dict(frame_index=10, answer="Finished", replay_action=False),
+            dict(frame_index=15, done=True),
+        ],
+    )
+    for epoch in range(5):
+        row = read_rows(ROOT, ROOT, trajectory_root=tmp_path, sampling_strategy=strategy, epoch=epoch)[0]
+        steps = row["steps"]
+        shift = lerobot.sampling_offset(strategy, 42, 0, epoch, 5)
+        assert [s["frame_index"] for s in steps] == [shift, shift, 5, 6, 6, 10, 15]
+        text, replay = steps[:2]
+        assert text["reasoning"] == "Grip" and text["answer"] == "Closing"
+        assert replay["images"] == text["images"] and replay["state_bins"] == text["state_bins"]
+        assert next(iter(text["images"].values()))["seconds"] == pytest.approx(shift / 30)
+        assert replay["actions"] == [10, 30, 50, 80, 100, 100, 100, 100, 100][shift : shift + 5]
+        assert steps[2]["reasoning"] == "Look" and steps[3]["reasoning"] == "Lift"
+        assert steps[-1]["done"]
+
+
+def test_alignment_collision_and_task_change():
+    frames = [{"task_index": int(i >= 6)} for i in range(12)]
+    labels = {
+        1: dict(frame_index=1, reasoning="Wait"),
+        3: dict(frame_index=3, answer="OK"),
+        4: dict(frame_index=4, reasoning="Before task"),
+        7: dict(frame_index=7, reasoning="Explicit", actions=[1] * 5),
+    }
+    assert lerobot._align_labels(frames, labels, 2, 12) == labels
+
+
+def test_epoch_refresh_and_grpo_reward_indices(tmp_path):
+    pytest.importorskip("trl")
+    from types import SimpleNamespace
+
+    from trl.trainer.utils import RepeatSampler
+
+    from ora.training.__main__ import SamplingEpoch, _pad_prompts, _training_rows
+    from ora.training.data import Prompts
+
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            dict(
+                mode="grpo",
+                model=str(ROOT),
+                data=str(ROOT),
+                output="out",
+                lerobot_sampling_strategy="random",
+                lerobot_sampling_seed=7,
+            )
+        )
+    )
+    assert parse_args(["--config", str(config)]).lerobot_sampling_strategy == "random"
+    args = parse_args(["--config", str(config), "--lerobot-sampling-strategy", "cycle"])
+    assert args.lerobot_sampling_seed == 7
+    padding = []
+    rows = _training_rows(args, 0, padding)
+    prompts = Prompts(rows, SimpleNamespace(slots=5, validate_actions=lambda x: None, root=ROOT))
+    _pad_prompts(prompts, sum(padding), 7, 0)
+    sampler = RepeatSampler(prompts, mini_repeat_count=2, seed=7)
+    length = len(prompts)
+    grpo = SamplingEpoch(args, prompts)
+    sft = SamplingEpoch(args.model_copy(update={"mode": "sft"}), rows)
+    for epoch in (0, 1, 2, 3, 4, 0):
+        for callback in (sft, grpo):
+            callback.on_epoch_begin(None, SimpleNamespace(epoch=epoch), None)
+        assert prompts.rows == rows
+        assert len(prompts) == length
+        assert {prompts.targets[i] for i in sampler} == {
+            (i, j) for i, row in enumerate(rows) for j in range(len(row["steps"]))
+        }
+        for i, (ep, j) in enumerate(prompts.targets):
+            assert prompts.reward_row(i)["steps"] == rows[ep]["steps"][: j + 1]
+        assert rows[0]["steps"][0]["frame_index"] == lerobot.sampling_offset("cycle", 7, 0, epoch, 5)
+
+
+def test_cup_cycle_retains_annotations_and_reanchors_actions():
+    root = ROOT.with_name("lerobot_v3_cup")
+    offsets = set()
+    lengths = set()
+    for epoch in range(5):
+        padding = []
+        steps = read_rows(root, ROOT, "raw", epoch=epoch, prompt_padding=padding)[0]["steps"]
+        shift = steps[0]["frame_index"]
+        offsets.add(shift)
+        lengths.add(len(steps) + sum(padding))
+        assert [s["frame_index"] for s in steps if s["answer"]] == [shift, 90, 120 + shift, 180, 240]
+        assert [s["frame_index"] for s in steps if s.get("reasoning")] == [shift, 120 + shift]
+        assert steps[-1]["frame_index"] == 300 and steps[-1]["done"]
+        assert sum(s["frame_index"] == 180 for s in steps) == 1
+        for i, step in enumerate(steps):
+            if step.get("reasoning"):
+                assert steps[i + 1]["images"] == step["images"]
+                assert steps[i + 1]["state_bins"] == step["state_bins"]
+                assert len(steps[i + 1]["actions"]) == 5
+    assert offsets == set(range(5))
+    assert len(lengths) == 1

@@ -41,6 +41,8 @@ class TrainingConfig(ReplaySettings):
     lerobot_camera_keys: tuple[str, str, str] | None = None
     lerobot_action_format: Literal["auto", "absolute-eef", "raw", "codes", "sidecar"] = "auto"
     lerobot_stride: PositiveInt | None = None
+    lerobot_sampling_strategy: Literal["fixed", "random", "cycle"] = "cycle"
+    lerobot_sampling_seed: int = 42
     action_input: Literal["auto", "raw", "codes"] = "auto"
     backbone_only: bool = False
     use_lora: bool | None = None
@@ -105,6 +107,8 @@ def parse_args(argv=None):
     parser.add_argument("--lerobot-camera-keys", nargs=3)
     parser.add_argument("--lerobot-action-format", choices=["auto", "absolute-eef", "raw", "codes", "sidecar"])
     parser.add_argument("--lerobot-stride", type=int)
+    parser.add_argument("--lerobot-sampling-strategy", choices=["fixed", "random", "cycle"])
+    parser.add_argument("--lerobot-sampling-seed", type=int)
     parser.add_argument("--replay-policy", choices=["auto", "always", "never"])
     parser.add_argument("--replay-autonomous-text", action=argparse.BooleanOptionalAction)
     parser.add_argument("--replay-user-reply", action=argparse.BooleanOptionalAction)
