@@ -90,27 +90,45 @@ def sampling_offset(strategy, seed, episode, epoch, stride):
     return offsets[position]
 
 
-def _align_labels(frames, labels, shift, stop):
-    """Move autonomous reasoning as a unit. Never pass another event or task boundary."""
+def _align_labels(frames, labels, shift, action_stop, stride, settings, mode):
+    """Move whole events, including dialogue and completion, without changing their order."""
     if not shift:
         return labels
+    size = len(frames)
     aligned = {}
-    indexes = list(labels)
-    for i, following in zip(indexes, indexes[1:] + [len(frames)], strict=True):
+    following = size
+    # Work backwards so adjacent annotations can move together.
+    for i in reversed(labels):
         label = labels[i]
         target = i + shift
+        if label.get("done") and target >= size:
+            # Last available observation on this epoch's grid. Never move
+            # completion ahead of a previous annotation or across a task change.
+            target = size - 1 - (size - 1 - shift) % stride
+            if any(target <= j < i for j in labels):
+                target = i
+        movable = any(label.get(k) for k in ("reasoning", "answer", "instruction", "done"))
         if (
-            label.get("reasoning")
-            and not label.get("instruction")
-            and label.get("source", "autonomous") == "autonomous"
-            and not any(k in label for k in ("actions", "raw_actions", "done"))
-            and target < min(stop, following)
-            and all(frames[j]["task_index"] == frames[i]["task_index"] for j in range(i + 1, target + 1))
+            movable
+            and "actions" not in label
+            and "raw_actions" not in label
+            and 0 <= target < following
+            and (target < action_stop or not _needs_native_action(label.copy(), settings, mode))
+            and all(
+                frames[j]["task_index"] == frames[i]["task_index"] for j in range(min(i, target), max(i, target) + 1)
+            )
         ):
             aligned[target] = dict(label, frame_index=target)
+            following = target
         else:
             aligned[i] = label
-    return aligned
+            following = i
+    return dict(reversed(aligned.items()))
+
+
+def _regular_count(events, delta, stride, action_stop):
+    stop = min([action_stop] + [i for i, label in events.items() if label.get("done")])
+    return len(range(delta, stop, stride)) - sum(i < stop and i % stride == delta for i in events)
 
 
 def _decisions(frames, labels, mode, stride, settings, tasks, shift=0):
@@ -229,23 +247,26 @@ def native_records(
             try:
                 shift = 0
                 if action_format != "sidecar" and stride > 1 and sampling_strategy != "fixed":
+                    if any(i >= len(frames) for i in labels):
+                        raise ValueError("trajectory frame_index is outside the episode")
                     stop = len(frames) - (ACTION_OFFSETS[-1] if action_format == "absolute-eef" else 0)
-                    stop = min([stop] + [i for i, label in labels.items() if label.get("done")])
                     shift = sampling_offset(sampling_strategy, sampling_seed, ep, epoch, stride)
                     if shift >= stop and not labels:
                         shift = 0
+                    events = _align_labels(frames, labels, shift, stop, stride, settings, action_format)
                     if prompt_padding is not None:
-                        # TRL caches dataset length. Only the number of non-annotated
-                        # action anchors varies; each annotation always appears once.
-                        def regular_count(delta):
-                            events = _align_labels(frames, labels, delta, stop)
-                            return len(range(delta, stop, stride)) - sum(
-                                i < stop and i % stride == delta for i in events
+                        # A moving done also changes the number of regular prompts before it.
+                        maximum = max(
+                            _regular_count(
+                                _align_labels(frames, labels, d, stop, stride, settings, action_format),
+                                d,
+                                stride,
+                                stop,
                             )
-
-                        maximum = max(regular_count(d) for d in range(min(stride, max(1, stop))))
-                        prompt_padding.append(maximum - regular_count(shift))
-                    labels = _align_labels(frames, labels, shift, stop)
+                            for d in range(min(stride, max(1, stop)))
+                        )
+                        prompt_padding.append(maximum - _regular_count(events, shift, stride, stop))
+                    labels = events
                 for i, step in _decisions(frames, labels, action_format, stride, settings, tasks, shift):
                     frame = frames[i]
                     state = frame["observation.state"]

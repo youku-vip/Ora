@@ -359,7 +359,7 @@ def test_reasoning_tracks_observation_and_future_actions(tmp_path, strategy):
         row = read_rows(ROOT, ROOT, trajectory_root=tmp_path, sampling_strategy=strategy, epoch=epoch)[0]
         steps = row["steps"]
         shift = lerobot.sampling_offset(strategy, 42, 0, epoch, 5)
-        assert [s["frame_index"] for s in steps] == [shift, shift, 5, 6, 6, 10, 15]
+        assert [s["frame_index"] for s in steps] == [shift, shift, 5, 6, 6, 10, 10 + shift if shift else 15]
         text, replay = steps[:2]
         assert text["reasoning"] == "Grip" and text["answer"] == "Closing"
         assert replay["images"] == text["images"] and replay["state_bins"] == text["state_bins"]
@@ -377,7 +377,7 @@ def test_alignment_collision_and_task_change():
         4: dict(frame_index=4, reasoning="Before task"),
         7: dict(frame_index=7, reasoning="Explicit", actions=[1] * 5),
     }
-    assert lerobot._align_labels(frames, labels, 2, 12) == labels
+    assert lerobot._align_labels(frames, labels, 2, 12, 5, lerobot.ReplaySettings(), "raw") == labels
 
 
 def test_epoch_refresh_and_grpo_reward_indices(tmp_path):
@@ -436,14 +436,77 @@ def test_cup_cycle_retains_annotations_and_reanchors_actions():
         shift = steps[0]["frame_index"]
         offsets.add(shift)
         lengths.add(len(steps) + sum(padding))
-        assert [s["frame_index"] for s in steps if s["answer"]] == [shift, 90, 120 + shift, 180, 240]
+        assert [s["frame_index"] for s in steps if s["answer"]] == [
+            shift,
+            90 + shift,
+            120 + shift,
+            180 + shift,
+            240 + shift,
+        ]
         assert [s["frame_index"] for s in steps if s.get("reasoning")] == [shift, 120 + shift]
-        assert steps[-1]["frame_index"] == 300 and steps[-1]["done"]
-        assert sum(s["frame_index"] == 180 for s in steps) == 1
+        assert steps[-1]["frame_index"] == (295 + shift if shift else 300) and steps[-1]["done"]
+        assert sum(s["frame_index"] == 180 + shift for s in steps) == 1
         for i, step in enumerate(steps):
-            if step.get("reasoning"):
+            if step.get("instruction"):
+                assert step["frame_index"] == 180 + shift and step["source"] == "user_chat"
+                assert step["answer"] == "我正在搬运杯子。"
+            elif step.get("answer"):
                 assert steps[i + 1]["images"] == step["images"]
                 assert steps[i + 1]["state_bins"] == step["state_bins"]
                 assert len(steps[i + 1]["actions"]) == 5
     assert offsets == set(range(5))
     assert len(lengths) == 1
+
+
+@pytest.mark.parametrize("strategy", ["cycle", "random"])
+def test_dialogue_and_done_shift_together(tmp_path, strategy):
+    write_labels(
+        tmp_path,
+        [
+            dict(frame_index=1, answer="Closing"),
+            dict(frame_index=8, instruction="Status?", reasoning="Look", answer="Busy", loss=False),
+            dict(frame_index=9, answer="Waiting", replay_action=False),
+            dict(frame_index=10, done=True),
+        ],
+    )
+    lengths = set()
+    for epoch in range(5):
+        padding = []
+        rows = read_rows(
+            ROOT, ROOT, trajectory_root=tmp_path, sampling_strategy=strategy, epoch=epoch, prompt_padding=padding
+        )
+        lengths.add(sum(s["loss"] for row in rows for s in row["steps"]) + sum(padding))
+        for ep, row in enumerate(rows):
+            shift = lerobot.sampling_offset(strategy, 42, ep, epoch, 5)
+            steps = row["steps"]
+            closing, chat, waiting, done = [s for s in steps if s["answer"] or s["done"]]
+            assert [s["frame_index"] for s in (closing, chat, waiting, done)] == [i + shift for i in (1, 8, 9, 10)]
+            replay = steps[steps.index(closing) + 1]
+            assert replay["images"] == closing["images"] and len(replay["actions"]) == 5
+            assert chat["source"] == "user_chat" and chat["instruction"] == "Status?"
+            assert not chat["loss"] and chat["reasoning"] == "Look" and chat["answer"] == "Busy"
+            assert steps[-3:] == [chat, waiting, done]
+            assert done["done"] and "actions" not in done
+    assert len(lengths) == 1
+
+
+def test_done_never_overwrites_previous_event_or_crosses_task():
+    frames = [{"task_index": 0} for _ in range(16)]
+    labels = {14: dict(frame_index=14, instruction="Status?", answer="Finished"), 15: dict(frame_index=15, done=True)}
+    settings = lerobot.ReplaySettings()
+    assert lerobot._align_labels(frames, labels, 2, 7, 5, settings, "absolute-eef") == labels
+    frames[-1]["task_index"] = 1
+    assert list(lerobot._align_labels(frames, {15: labels[15]}, 2, 7, 5, settings, "absolute-eef")) == [15]
+
+
+def test_grpo_padding_uses_shifted_completion(tmp_path):
+    write_labels(tmp_path, [dict(frame_index=5, done=True)])
+    lengths = set()
+    for epoch in range(5):
+        padding = []
+        rows = read_rows(ROOT, ROOT, trajectory_root=tmp_path, epoch=epoch, prompt_padding=padding)
+        lengths.add(sum(len(r["steps"]) for r in rows) + sum(padding))
+        for ep, row in enumerate(rows):
+            shift = lerobot.sampling_offset("cycle", 42, ep, epoch, 5)
+            assert [s["frame_index"] for s in row["steps"]] == [shift, 5 + shift]
+    assert lengths == {4}
