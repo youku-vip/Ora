@@ -332,3 +332,38 @@ def test_narrated_action_replays_in_separate_turn(encoder, reasoning):
     reward = reward_adapter(encoder, ds, default_reward)
     assert reward([tokens, action + [4]], [0, 1]) == [1.0, 1.0]
     assert reward([tokens, action + [4]], [1, 0]) == [0.0, 0.0]
+
+
+def test_weighted_sft_labels_and_gradients(encoder, episode):
+    from ora.training.weighted import ACCURACIES, GROUPS, Metrics, OraSFTTrainer
+
+    batch = SupervisedCollator(encoder, 1024)([episode])
+    groups = batch["loss_groups"]
+    assert groups[groups != 0].tolist() == [1] * 4 + [3] * 10 + [1] * 3 + [2] * 2 + [4]
+    assert torch.equal(groups.eq(0), batch["labels"].eq(-100))
+    labels = batch["labels"][:, 1:]
+    scores = torch.randn(1, groups.shape[1], 20, requires_grad=True)
+
+    def model(logits_to_keep, **kwargs):
+        assert "labels" not in kwargs and "loss_groups" not in kwargs
+        return SimpleNamespace(logits=scores[:, logits_to_keep])
+
+    accelerator = SimpleNamespace(device="cpu", num_processes=1, reduce=lambda x, reduction: x)
+    trainer = SimpleNamespace(
+        weights=torch.tensor([0.0, 1.0, 0.0, 3.0, 2.0]),
+        data_collator=SimpleNamespace(encoder=encoder),
+        accelerator=accelerator,
+        ora_metrics=Metrics([k + "_loss" for k in GROUPS] + list(ACCURACIES)),
+    )
+    ce = torch.nn.functional.cross_entropy(scores[0, :-1], labels[0], reduction="none")
+    weights = trainer.weights[groups[0, 1:]]
+    denominator = OraSFTTrainer._get_num_items_in_batch(trainer, [batch, batch], "cpu")
+    loss = OraSFTTrainer.compute_loss(trainer, model, batch, num_items_in_batch=denominator)
+    torch.testing.assert_close(loss, (ce * weights).sum() / weights.sum() / 2)
+    loss.backward()
+    assert not scores.grad[0, :-1][weights == 0].any()
+    assert scores.grad[0, :-1][weights > 0].abs().sum() > 0
+    log = trainer.ora_metrics.flush(accelerator)
+    assert log["action_loss"] == pytest.approx(ce[groups[0, 1:] == 3].mean().item())
+    assert set(ACCURACIES) <= log.keys()
+    assert trainer.ora_metrics.flush(accelerator) == {}

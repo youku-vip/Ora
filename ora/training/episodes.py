@@ -172,6 +172,8 @@ def episode_batch(row, encoder, max_length):
         raise ValueError("Episode framing does not match the Ora template")
     header = tok.encode("<|im_start|>assistant\n", add_special_tokens=False)
     labels = torch.full_like(ids, -100)
+    # 0 ignored, 1 reasoning, 2 answer, 3 action, 4 done.
+    groups = torch.zeros_like(ids)
     for step, left, right in zip(row["steps"], starts[1::2], ends[1::2], strict=True):
         begin = left + len(header)
         if ids[left:begin].tolist() != header or begin >= right:
@@ -185,5 +187,18 @@ def episode_batch(row, encoder, max_length):
         stop = right + int(bool(step.get("reasoning") or step.get("answer")))
         if step.get("loss", True):
             labels[begin:stop] = ids[begin:stop]
+            if step.get("actions"):
+                groups[begin:stop] = 3
+            elif step.get("done"):
+                groups[begin:stop] = 4
+            elif not step.get("answer"):
+                groups[begin:stop] = 1
+            else:
+                groups[begin:stop] = 2
+                if step.get("reasoning"):
+                    close = tok.convert_tokens_to_ids("</think>")
+                    split = ids[begin:stop].tolist().index(close) + 1
+                    groups[begin : begin + split] = 1
+    batch["loss_groups"] = groups.unsqueeze(0)
     batch["labels"] = labels.unsqueeze(0)
     return batch

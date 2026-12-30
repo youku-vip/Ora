@@ -7,12 +7,13 @@ from random import Random
 
 import torch
 from transformers import AutoProcessor, TrainerCallback, set_seed
-from trl import GRPOConfig, SFTConfig, SFTTrainer
+from trl import GRPOConfig, SFTConfig
 
 from .config import TrainingConfig, parse_args
 from .data import TEMPLATE, Encoder, Prompts, SupervisedCollator, read_rows
 from .model import export_policy, load_policy, lora_config, merge
-from .objectives import EpisodeWindow, OraGRPOTrainer, PolicyWindow, default_reward, reward_adapter
+from .objectives import EpisodeWindow, OraGRPOTrainer, PolicyWindow, reward_adapter
+from .weighted import OraSFTTrainer, WeightedReward
 
 
 def training_options(a: TrainingConfig, world: int):
@@ -160,7 +161,7 @@ def _build_trainer(a: TrainingConfig, world: int):
         if dataset.episodes and a.max_new_tokens < encoder.slots + 1:
             raise ValueError("Allow enough tokens for an action block and its delimiter")
         processor.tokenizer.padding_side = "left"
-        reward = default_reward
+        reward = WeightedReward(a)
         if a.reward:
             module, name = a.reward.split(":")
             reward = getattr(importlib.import_module(module), name)
@@ -201,6 +202,8 @@ def _build_trainer(a: TrainingConfig, world: int):
         kwargs["callbacks"] = [SamplingEpoch(a, dataset if a.mode == "grpo" else rows)]
     if a.mode == "grpo":
         trainer = OraGRPOTrainer(**kwargs, train_dataset=dataset, reward_funcs=reward_adapter(encoder, dataset, reward))
+        if isinstance(reward, WeightedReward):
+            trainer.ora_metrics = reward.metrics
         trainer.ora_max_length = a.max_length
         if dataset.episodes:
             trainer.episode_window = EpisodeWindow(encoder)
@@ -213,7 +216,9 @@ def _build_trainer(a: TrainingConfig, world: int):
         if trainer.ref_model is not None:
             trainer.ref_model.get_output_embeddings().register_forward_hook(window)
         return trainer
-    return SFTTrainer(**kwargs, train_dataset=rows, data_collator=SupervisedCollator(encoder, a.max_length))
+    return OraSFTTrainer(
+        **kwargs, train_dataset=rows, data_collator=SupervisedCollator(encoder, a.max_length), ora_config=a
+    )
 
 
 def main():

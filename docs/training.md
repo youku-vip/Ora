@@ -391,14 +391,14 @@ SFT 和 GRPO 共用动作加载器。四套 A100 配置都支持 `action_input` 
 | `action_input` | 动作字段 | 加载行为 |
 | --- | --- | --- |
 | `raw` | `raw_actions` | 直接读取未归一化的 5×20 动作块，加载时完成归一化和 FSQ 编码 |
-| `codes` | `actions` | 读取 5 个 0 到 4095 的局部动作码，跳过编解码器加载和编码 |
+| `codes` | `actions` | 读取 5 个 0 到 4095 的局部动作码，跳过编码。GRPO 开启物理奖励时仍需解码器 |
 | `auto`（默认） | 两者任选其一 | 按步骤识别，允许不同步骤使用不同格式，同一步不能同时提供两个字段 |
 
 **原始动作的坐标约定**沿用 [Ora-BF16 的动作定义](workflows/trt-inference.md#policy-contract)。以观测时刻 `t` 的实测位姿为锚点，取 `t+5` 到 `t+9` 共五行。每行 20 个数，先左臂再右臂，每臂依次包含位置增量 XYZ、六维旋转增量和夹爪绝对闭合量。旋转满足 `R_goal = delta_R @ R_anchor`。夹爪下标为 9 和 19，0 表示张开，1 表示闭合。原始关节角日志需要先转换到这个末端坐标格式。不要提前归一化，也不要把当前帧之后的动作写进观测。
 
 [原始样例](../examples/training/episodes_raw.jsonl)中，右夹爪闭合量依次为 0.1、0.3、0.5、0.8、1.0。用配套 Ora-BF16 编码器得到[等价动作码样例](../examples/training/episodes_codes.jsonl)中的 `[3, 2121, 3243, 2784, 3711]`。两份样例里，第一条助手消息只含推理，第二条只含动作。请勿手动添加词表偏移或结束符。
 
-原始模式会校验检查点的 `norm_stats.json`、`action_tokenizer.pt` 和 `action_tokenizer_stats.json`，各进程加载数据时在 CPU 上分批编码，每个动作块只编码一次，后续各轮训练复用动作码。无需另存量化文件。训练目标仍为离散 token，FSQ 编解码器始终冻结。GRPO 自定义奖励收到的参考动作与预测动作均为局部码。
+原始模式会校验检查点的 `norm_stats.json`、`action_tokenizer.pt` 和 `action_tokenizer_stats.json`，各进程加载数据时在 CPU 上分批编码，每次重新采样时编码本轮选中的动作块。无需另存量化文件。训练目标仍为离散 token，FSQ 编解码器始终冻结。GRPO 自定义奖励收到的参考动作与预测动作均为局部码。
 
 **仅训练主干**时，设置 `"backbone_only": true` 或添加 `--backbone-only`。此处主干指语言解码器层及其最终归一化层。视觉网络、输入嵌入和输出头全部冻结。启用 LoRA 后只更新主干内允许训练的 PEFT 参数。默认值为 `false`，可用 `--no-backbone-only` 恢复原配置的更新范围。
 
@@ -517,6 +517,25 @@ bash scripts/train_ora.sh sft "$MODEL" "$DATA" outputs/lora-custom --use-lora \
 
 JSON 还可设置 rank_pattern、alpha_pattern、exclude_modules 和 modules_to_save。后者会额外训练并保存完整模块，请留意显存。训练后在 final/adapter_config.json 核对 PEFT 实际参数。GRPO 使用 LoRA 时要求 bias 为 none 且 lora_dropout 为 0，以便禁用适配器时保留冻结的参考策略，并使采样与评分一致。
 
+## SFT 分项损失
+
+全量与 LoRA 使用同一套按 token 加权的交叉熵。以下为默认值，可合入 SFT 配置，命令行如 `--action-loss-weight 2` 优先于文件。以下数值是实验起点，全部设为 1 可恢复等权重。
+
+```json
+{
+  "loss_type": "weighted_ce",
+  "loss_normalization": "weighted_tokens",
+  "reasoning_loss_weight": 1.0,
+  "answer_loss_weight": 1.0,
+  "action_loss_weight": 3.0,
+  "done_loss_weight": 2.0
+}
+```
+
+每个梯度累积窗口将有效 token 的交叉熵乘以类别权重，求和后除以所有进程的有效权重总和。零权重只关闭该类目标的梯度，分项统计仍保留。混合文本从开头到 `</think>` 归为推理，之后的分隔符、回复和文本结束标记归为回复。仅推理或仅回复时整段归属相应类别，只有回复时包含模型生成的空思考块。预填的空思考块、图像、状态、用户输入、动作与完成回合的结束符、填充及 `loss:false` 均不计入损失。
+
+按 `logging_steps` 输出总 `loss` 和未加权的 `reasoning_loss`、`answer_loss`、`action_loss`、`done_loss`。对应准确率为 `reasoning_accuracy`、`answer_accuracy`、`action_token_accuracy`、`done_accuracy`。SFT 按真实历史预测下一 token，`action_chunk_accuracy` 要求五个码全部正确，`route_accuracy` 检查自主回合首 token 类型。分项按各卡有效计数汇总，当前窗口没有样本的类别不显示。
+
 ## GRPO
 
 同一条轨迹可以交替出现推理和动作。以下命令从全量 SFT 导出目录开始训练，也可换成原始 BF16 策略或合并后的目录。
@@ -531,9 +550,44 @@ TRL 负责组内采样、跨卡汇总奖励、优势标准化、裁剪和 KL 正
 
 策略和参考模型在同一个前缀下使用相同的生成约束。首个 token 可选推理、动作或结束。采样到动作码后补齐动作块，采样到推理标记后只能继续文本，关闭思考块后可回复或结束。直接回复模式使用预填的空思考块。轨迹模式下 `max_new_tokens` 至少为 6，包含 5 个动作码和固定分隔符。文本回合需为推理、模板换行及可选回复留足长度。
 
-默认奖励先检查是否需要推理和最终输出类型，选错或生成不完整得零分。推理和回复使用忽略大小写的字符串相似度，动作按相同位置的码命中率打分。同轮含推理与回复时取两项均值。重放后的动作独立评分。结束决策按是否正确结束打分。动作码奖励通常很稀疏，不能代表真实成功率。若 `reward_std` 持续为零，组内没有相对偏好信号。初始 `loss` 接近零时可结合 `grad_norm` 判断是否有梯度。
+默认奖励配置如下。权重为有限非负数，误差尺度必须为正，支持命令行覆盖，例如 `--rotation-scale-rad 0.2`。
 
-通过 `--reward my_rewards:score` 加载可导入的函数，返回有限数值，越大越好。轨迹模式下 `row["step_index"]` 是展开后从 0 开始的回合索引，原始帧号为 `row["steps"][-1]["frame_index"]`。`row["steps"]` 只包含截至当前步骤的记录，最后一项含当前参考决策。预测字典只包含当前回合的输出字段，生成不完整则返回空字典。以下示例在默认奖励上增加少量类型判断分，便于检查模型是否能选择合适的决策类型。
+```json
+{
+  "reasoning_reward_weight": 1.0,
+  "answer_reward_weight": 1.0,
+  "done_reward_weight": 1.0,
+  "route_reward_weight": 0.0,
+  "action_token_reward_weight": 0.25,
+  "position_reward_weight": 0.3,
+  "rotation_reward_weight": 0.2,
+  "gripper_reward_weight": 0.15,
+  "smoothness_reward_weight": 0.1,
+  "position_scale_m": 0.05,
+  "rotation_scale_rad": 0.3,
+  "gripper_scale": 0.2,
+  "smoothness_scale_m": 0.02
+}
+```
+
+预测字段集合必须匹配当前参考回合，包含是否有推理。缺少字段、回合不完整或类型错误时计零分。匹配时，对当前适用项和可选路由奖励取加权平均。分母为零时得零分。单项正权重在归一化中抵消，因此仅增大 done 权重不会提高结束回合在采样中的占比。文本使用忽略大小写的字符串相似度。结束标志精确匹配，重放动作独立评分。
+
+动作码按位置计算命中率。预测码和参考码都用检查点的冻结 FSQ 解码器解码并反归一化，得到相对观测帧的 5×20 动作。物理分项得分为 `exp(-平均误差 / 尺度)`，对双臂及各时间步取平均。四个物理权重都为零时跳过解码。若要恢复原动作码评分，同时保持路由权重为零、动作码权重为正。
+
+| 日志 | 计算方式 |
+| --- | --- |
+| `position_reward` | XYZ 欧氏距离，单位米 |
+| `rotation_reward` | Rot6D 转旋转矩阵后的 SO(3) 测地角，单位弧度 |
+| `gripper_reward` | 夹爪闭合量绝对误差 |
+| `smoothness_reward` | 两条 XYZ 轨迹二阶差分之间的欧氏距离，按采样步计算 |
+| `action_token_reward` | 同位置动作码命中率 |
+| `reasoning_reward`、`answer_reward` | 文本相似度 |
+| `route_reward`、`done_reward` | 输出字段匹配和结束决策命中 |
+| `combined_reward` | 当前窗口逐候选加权得分的均值 |
+
+GRPO 与 SFT 共用准确率名称，GRPO 按实际生成结果统计，文本要求去除首尾空白并忽略大小写后完全匹配，路由要求字段集合匹配。TRL 另行记录策略损失、奖励离散度、裁剪及启用时的 KL。物理奖励衡量与解码示范的接近程度，无法判断实际抓取是否成功。若组内奖励完全一致，模型没有相对偏好信号。
+
+通过 `--reward my_rewards:score` 加载可导入的函数，返回有限数值，越大越好。轨迹模式下 `row["step_index"]` 是展开后从 0 开始的回合索引，原始帧号为 `row["steps"][-1]["frame_index"]`。`row["steps"]` 只包含截至当前步骤的记录，最后一项含当前参考决策。预测字典只包含当前回合的输出字段，生成不完整则返回空字典。自定义函数会替换内置加权奖励及其分项日志。以下示例复用原始动作码和文本评分函数，加入类型判断分。
 
 ```python
 from ora.training.objectives import default_reward
@@ -546,4 +600,4 @@ def score(row, prediction):
     return 0.1 * float(matched) + 0.9 * default_reward(row, prediction)
 ```
 
-正式训练可改用解码后的动作误差或独立评估器。旧版单轮文本任务可用 [exact_answer](../examples/training/rewards.py) 读取 `aliases`，该函数不适用于轨迹数据。
+旧版单轮文本任务可用 [exact_answer](../examples/training/rewards.py) 读取 `aliases`，该函数不适用于轨迹数据。

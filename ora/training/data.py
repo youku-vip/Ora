@@ -143,6 +143,7 @@ class SupervisedCollator:
         if batch["input_ids"].size(1) > self.max_length:
             raise ValueError("Example exceeds --max-length including completion")
         batch["labels"] = torch.nn.functional.pad(target, (prompt["input_ids"].size(1), 0), value=-100)
+        batch["loss_groups"] = batch["labels"].ne(-100).long() * (3 if row.get("actions") is not None else 2)
         return batch
 
     def __call__(self, rows):
@@ -155,6 +156,7 @@ class SupervisedCollator:
         pad_values = {
             "input_ids": self.encoder.tokenizer.pad_token_id,
             "labels": -100,
+            "loss_groups": 0,
             "attention_mask": 0,
             "mm_token_type_ids": 0,
         }

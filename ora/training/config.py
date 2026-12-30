@@ -74,6 +74,26 @@ class TrainingConfig(ReplaySettings):
     bf16: bool = True
     gradient_checkpointing: bool = True
 
+    loss_type: Literal["weighted_ce"] = "weighted_ce"
+    loss_normalization: Literal["weighted_tokens"] = "weighted_tokens"
+    reasoning_loss_weight: NonNegativeFloat = 1.0
+    answer_loss_weight: NonNegativeFloat = 1.0
+    action_loss_weight: NonNegativeFloat = 3.0
+    done_loss_weight: NonNegativeFloat = 2.0
+    reasoning_reward_weight: NonNegativeFloat = 1.0
+    answer_reward_weight: NonNegativeFloat = 1.0
+    done_reward_weight: NonNegativeFloat = 1.0
+    route_reward_weight: NonNegativeFloat = 0.0
+    action_token_reward_weight: NonNegativeFloat = 0.25
+    position_reward_weight: NonNegativeFloat = 0.3
+    rotation_reward_weight: NonNegativeFloat = 0.2
+    gripper_reward_weight: NonNegativeFloat = 0.15
+    smoothness_reward_weight: NonNegativeFloat = 0.1
+    position_scale_m: PositiveFloat = 0.05
+    rotation_scale_rad: PositiveFloat = 0.3
+    gripper_scale: PositiveFloat = 0.2
+    smoothness_scale_m: PositiveFloat = 0.02
+
     group_size: int = Field(default=4, ge=2)
     max_new_tokens: PositiveInt = 64
     beta: NonNegativeFloat = 0.04
@@ -130,6 +150,11 @@ def parse_args(argv=None):
         grpo.add_argument(f"--{name}", type=int)
     for name in ("beta", "temperature", "epsilon"):
         grpo.add_argument(f"--{name}", type=float)
+    for field in TrainingConfig.model_fields:
+        if field.endswith("_loss_weight"):
+            parser.add_argument("--" + field.replace("_", "-"), type=float)
+        elif field.endswith("_reward_weight") or "_scale" in field:
+            grpo.add_argument("--" + field.replace("_", "-"), type=float)
     grpo.add_argument("--reward", help="Python module:function for GRPO")
 
     overrides = vars(parser.parse_args(argv))
@@ -154,6 +179,20 @@ def parse_args(argv=None):
         args = TrainingConfig.model_validate_json(json.dumps(values))
     except ValidationError as exc:
         parser.error(str(exc))
+    if args.mode == "grpo" and any(
+        k.endswith("_loss_weight") or k in {"loss_type", "loss_normalization"} for k in values
+    ):
+        parser.error("Weighted CE options require SFT or LoRA mode")
+    if args.mode in {"sft", "lora"} and not any(
+        (args.reasoning_loss_weight, args.answer_loss_weight, args.action_loss_weight, args.done_loss_weight)
+    ):
+        parser.error("At least one SFT loss weight must be positive")
+    if (
+        args.mode == "grpo"
+        and not args.reward
+        and not any(getattr(args, k) for k in TrainingConfig.model_fields if k.endswith("_reward_weight"))
+    ):
+        parser.error("At least one GRPO reward weight must be positive")
     if args.mode == "merge":
         if not args.adapter or args.data or args.use_lora:
             parser.error("merge requires --adapter, --model and --output only")

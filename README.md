@@ -308,7 +308,7 @@ In `synthetic-gripper-close`, source steps 3 and 6 assess different grasp outcom
 
 Both SFT and GRPO accept [raw actions](examples/training/episodes_raw.jsonl) or [the equivalent codes](examples/training/episodes_codes.jsonl). Set `action_input` to `raw` or `codes` to require that representation. The default `auto` accepts either representation per step. Never supply both on the same step.
 
-For Ora-BF16, each row follows the [policy contract](docs/workflows/trt-inference.md#policy-contract). At observation time `t`, use rows `t+5` through `t+9` relative to the measured pose at `t`. Each arm contributes XYZ displacement, a 6D relative rotation and absolute gripper closure in [0, 1], left arm first. Raw joint logs require conversion to this layout. Loading raw actions runs the CPU codec once per chunk per process. The training target remains discrete. Code-only datasets skip the codec entirely.
+For Ora-BF16, each row follows the [policy contract](docs/workflows/trt-inference.md#policy-contract). At observation time `t`, use rows `t+5` through `t+9` relative to the measured pose at `t`. Each arm contributes XYZ displacement, a 6D relative rotation and absolute gripper closure in [0, 1], left arm first. Raw joint logs require conversion to this layout. Loading raw actions runs the CPU codec once per chunk per process. The training target remains discrete. Code-only data skips encoding. The default physical GRPO reward still loads the decoder when scoring actions.
 
 Set `backbone_only: true` to update only the language decoder blocks and final norm, freezing the vision tower, input embeddings and output head. With LoRA this restricts updates to trainable PEFT parameters in that backbone. The four presets default to `false` to preserve their original scope. The FSQ codec stays frozen in all modes.
 
@@ -325,6 +325,25 @@ bash scripts/train_ora.sh --config configs/training/grpo_full_a100_80g.json \
 ```
 
 These two checks use the same synthetic gripper task. They exercise the data paths independently. Follow the next sections for a sequential SFT and GRPO run.
+
+#### Weighted SFT and metrics
+
+Merge the following defaults into either SFT preset. CLI flags such as `--action-loss-weight 2` override JSON. All four weights are finite and nonnegative. Set all to 1 for the previous equal-token objective.
+
+```json
+{
+  "loss_type": "weighted_ce",
+  "loss_normalization": "weighted_tokens",
+  "reasoning_loss_weight": 1.0,
+  "answer_loss_weight": 1.0,
+  "action_loss_weight": 3.0,
+  "done_loss_weight": 2.0
+}
+```
+
+The trainer divides the sum of weighted next-token cross-entropies by the sum of supervised token weights across ranks and accumulation microbatches. A zero weight removes that group's gradient. In a combined text turn, reasoning includes the closing think tag, and the answer gets the rest, including text EOS. A single-field turn belongs entirely to its field (including an empty think block for answer-only narration). Prefilled direct-reply prefixes, observations, action/done delimiters, padding and `loss:false` stay masked.
+
+Every `logging_steps`, check `reasoning_loss`, `answer_loss`, `action_loss`, `done_loss` (unweighted token means), their token accuracies (`reasoning_accuracy`, `answer_accuracy`, `action_token_accuracy`, `done_accuracy`), `action_chunk_accuracy` (all five correct) and `route_accuracy` (first-token type for routed turns). SFT uses teacher forcing. A missing metric means no corresponding target was observed in that interval. As in [OraSim's training loop](https://github.com/yunbeiz/OraSim/blob/b4f33fd6469b48c169cf68adaebe3562e6080e86/ora_ft/train.py), action loss and accuracy are logged separately. Here the full episode remains causal.
 
 ### 3. Run SFT and merge its adapter
 
@@ -355,7 +374,33 @@ python -m ora.training merge --model "$POLICY" \
     --adapter outputs/grpo-demo/final --output outputs/grpo-merged
 ```
 
-The default reward checks the output type and whether reasoning was expected. Reasoning and reply text are scored by string similarity, averaged when both appear. A replayed action receives its own reward. Direct actions use code accuracy and completion uses exact match. A wrong decision type scores zero. These checks can give sparse rewards and do not measure execution success.
+#### GRPO physical rewards
+
+Both GRPO presets use the following defaults. Override any option with its hyphenated CLI flag, for example `--position-scale-m 0.03`. These are starting values for experimentation.
+
+```json
+{
+  "reasoning_reward_weight": 1.0,
+  "answer_reward_weight": 1.0,
+  "done_reward_weight": 1.0,
+  "route_reward_weight": 0.0,
+  "action_token_reward_weight": 0.25,
+  "position_reward_weight": 0.3,
+  "rotation_reward_weight": 0.2,
+  "gripper_reward_weight": 0.15,
+  "smoothness_reward_weight": 0.1,
+  "position_scale_m": 0.05,
+  "rotation_scale_rad": 0.3,
+  "gripper_scale": 0.2,
+  "smoothness_scale_m": 0.02
+}
+```
+
+The built-in scorer checks the predicted field set, including the presence of reasoning. A malformed turn or wrong fields score zero. Eligible scores form a weighted mean over the current turn only, including optional route credit. A zero denominator gives zero. With only one active term, its positive weight cancels. Text uses case-insensitive string similarity. Completion uses exact match. Replayed actions are scored separately.
+
+For actions, the frozen checkpoint FSQ decoder and inverse normalization convert **both** candidate and reference codes into observation-relative 5×20 physical targets. Each physical score is `exp(-mean_error / scale)` with positive scales. Errors average across arms and time. Position uses Euclidean distance in meters, rotation uses the SO(3) angle in radians, gripper uses absolute closure error, and smoothness compares second differences of XYZ in meters per sampled step squared. Smoothness measures agreement with the reference trajectory. No simulator success is inferred. To use only code accuracy for actions, set the four physical weights and route weight to zero and keep a positive token weight.
+
+Logs include `combined_reward`, `route_reward`, `reasoning_reward`, `answer_reward`, `done_reward`, `action_token_reward`, `position_reward`, `rotation_reward`, `gripper_reward` and `smoothness_reward` for observed categories. Accuracy names match SFT, but GRPO checks generated samples, exact stripped case-insensitive text and matching decision fields. All component statistics aggregate sums and counts across ranks. TRL also logs its policy loss, reward spread, clipping and KL when enabled. The custom reward hook replaces the built-in scorer and its component logs.
 
 Use `--reward my_rewards:score` for a custom finite score. For episodes, `score(row, prediction)` receives history through the labeled current step (`row["steps"][-1]`), a zero-based expanded turn index `row["step_index"]` and a predicted decision dictionary. See the [reward example](docs/training.md#grpo). The [alias-aware reward](examples/training/rewards.py) is for legacy text rows only.
 

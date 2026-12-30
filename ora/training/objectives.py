@@ -9,9 +9,10 @@ from trl import GRPOTrainer
 from ora.models.qwen3_vl_action.action_content import ROBOT_TASK_DONE_TOKEN
 
 from .episodes import DIRECT_PREFIX
+from .weighted import MetricLogging
 
 
-class OraGRPOTrainer(GRPOTrainer):
+class OraGRPOTrainer(MetricLogging, GRPOTrainer):
     episode_window = None
 
     def _generate_single_turn(self, *args, **kwargs):
@@ -52,6 +53,7 @@ class PolicyWindow:
 
 
 def default_reward(row, prediction):
+    """Legacy token-only helper for custom rewards. The trainer uses WeightedReward."""
     if "steps" in row:
         step = row["steps"][-1]
         fields = [key for key in ("reasoning", "answer", "actions", "done") if step.get(key)]
