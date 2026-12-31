@@ -367,3 +367,20 @@ def test_weighted_sft_labels_and_gradients(encoder, episode):
     assert log["action_loss"] == pytest.approx(ce[groups[0, 1:] == 3].mean().item())
     assert set(ACCURACIES) <= log.keys()
     assert trainer.ora_metrics.flush(accelerator) == {}
+
+
+def test_planned_prompt_lengths_match_real_prefixes(encoder, episode):
+    from ora.training.batching import measure
+
+    ds = Prompts([episode], encoder)
+    sizes = measure(episode, encoder, True, 1024)
+    for i, (_, j) in enumerate(ds.targets):
+        prefix = encoder.tokenizer.apply_chat_template(
+            ds[i]["prompt"],
+            chat_template=TEMPLATE,
+            tokenize=False,
+            add_generation_prompt=True,
+            is_action_generation=True,
+            enable_thinking=True,
+        )
+        assert sizes[j].tokens == len(encoder.tokenizer.encode(prefix))

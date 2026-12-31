@@ -9,6 +9,7 @@ import torch
 from transformers import AutoProcessor, TrainerCallback, set_seed
 from trl import GRPOConfig, SFTConfig
 
+from .batching import BatchStats
 from .config import TrainingConfig, parse_args
 from .data import TEMPLATE, Encoder, Prompts, SupervisedCollator, read_rows
 from .model import export_policy, load_policy, lora_config, merge
@@ -83,6 +84,11 @@ def restrict_to_backbone(model):
 
 def make_trainer(a: TrainingConfig, world: int):
     trainer = _build_trainer(a, world)
+    trainer.ora_config = a
+    encoder = trainer.train_dataset.encoder if a.mode == "grpo" else trainer.data_collator.encoder
+    trainer.batch_stats = BatchStats(a, encoder)
+    if (a.data / "meta/info.json").is_file() and a.lerobot_sampling_strategy != "fixed":
+        trainer.epoch_rows = lambda epoch: _training_rows(a, epoch, [])
     if a.backbone_only:
         restrict_to_backbone(trainer.model)
     return trainer

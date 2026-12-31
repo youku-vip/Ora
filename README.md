@@ -118,6 +118,28 @@ python -c 'import torch; print("Visible GPUs:", torch.cuda.device_count())'
 
 The launcher uses all visible GPUs by default. Set `CUDA_VISIBLE_DEVICES=0,1,2,3` to use the first four. The presets target 80 GB A100s with BF16 and gradient checkpointing. For full training, start with 4–8 GPUs. On 2–3 GPUs, automatic CPU offload increases host memory use. Budget roughly 36 GB of host RAM per process just to load the full FP32 policy, plus room for export and offload.
 
+#### Distributed batches on A100 80 GB
+
+All four [training presets](configs/training) enable `batching_strategy: "length_bucket"` and `distributed_length_balancing`. Multi-GPU LoRA uses DDP and full training uses FSDP2. To use two four-GPU hosts, run this on both with the same data, shared output directory and reachable address of node 0. Set `NODE_RANK=1` on the second host.
+
+```bash
+NNODES=2 NODE_RANK=0 MASTER_ADDR=10.0.0.10 MASTER_PORT=29500 NPROC_PER_NODE=4 \
+  bash scripts/train_ora.sh --config configs/training/sft_lora_a100_80g.json
+```
+
+| Preset | Per-GPU microbatch | Sequence limit |
+| --- | --- | --- |
+| SFT full | Up to 4 episodes and 8,192 padded tokens | 8,192 |
+| SFT LoRA | Up to 8 episodes and 16,384 padded tokens | 8,192 |
+| GRPO full / LoRA | 1 candidate per training microstep, 4 per global group | 8,192 including generation budget |
+
+These are starting budgets. A single sequence must fit on one rank. Oversized samples raise an error. To tune the presets, start with a short run and inspect the logs.
+
+- The processor measures tokens including images and replay. Workers share lengths and build the same plan for each sampling epoch. `length_bucket_boundaries` sets increasing upper bounds. `shuffle_within_bucket` permutes samples and `shuffle_buckets` shuffles planned steps. Small tails can cross bucket boundaries. If there are too few samples to keep all ranks active, SFT repeats tail samples.
+- SFT uses `dynamic_batch_size`, `max_tokens_per_gpu` and `max_batch_size`. Optional `max_images_per_gpu` and `max_visual_tokens_per_gpu` cap vision cost. Planning conservatively multiplies each maximum by the largest rank batch size. Epoch-based dynamic training measures future offsets up front for the LR schedule. A positive `max_steps` allows lazy planning. Use `dynamic_batch_size: false` for fixed `batch_size` and also set `batching_strategy: "standard"` to restore the framework sampler.
+- GRPO keeps candidates for a prompt contiguous in global rank order. Groups may span GPUs. The last generation batch repeats whole prompt groups if needed. Dynamic SFT budgets do not apply.
+- Every `logging_steps`, `log_batch_metrics` reports sequence lengths, tokens, images, throughput, `padding_ratio`, `token_utilization` (valid / padded capacity) and `rank_token_imbalance` (mean of per-step maximum / mean valid tokens across ranks minus one). `log_gpu_memory` reports the largest allocated, reserved and peak allocated GPU memory across ranks in GiB. See the [Chinese tuning guide](docs/training.md).
+
 ### 2. Prepare SFT and GRPO data
 
 Both stages accept a JSONL file, a dataset directory or a single episode directory in `data` / `--data`.
@@ -328,18 +350,24 @@ These two checks use the same synthetic gripper task. They exercise the data pat
 
 #### Weighted SFT and metrics
 
-Merge the following defaults into either SFT preset. CLI flags such as `--action-loss-weight 2` override JSON. All four weights are finite and nonnegative. Set all to 1 for the previous equal-token objective.
+Both A100 SFT presets use these settings. CLI flags such as `--action-loss-weight 2` override JSON. All four weights are finite and nonnegative. Use `weighted_tokens` and set all weights to 1 for equal token weighting.
 
 ```json
 {
   "loss_type": "weighted_ce",
-  "loss_normalization": "weighted_tokens",
+  "loss_normalization": "per_episode",
   "reasoning_loss_weight": 1.0,
   "answer_loss_weight": 1.0,
   "action_loss_weight": 3.0,
   "done_loss_weight": 2.0
 }
 ```
+
+Choose `loss_normalization` before training.
+
+- `weighted_tokens` uses the category weights directly (default when omitted).
+- `per_episode` scales each supervised row to total weight 1, giving short and long episodes equal weight.
+- `per_turn` divides each token weight by the number of positive-weight targets in its assistant turn. Category weights still distinguish actions from replies.
 
 The trainer divides the sum of weighted next-token cross-entropies by the sum of supervised token weights across ranks and accumulation microbatches. A zero weight removes that group's gradient. In a combined text turn, reasoning includes the closing think tag, and the answer gets the rest, including text EOS. A single-field turn belongs entirely to its field (including an empty think block for answer-only narration). Prefilled direct-reply prefixes, observations, action/done delimiters, padding and `loss:false` stay masked.
 

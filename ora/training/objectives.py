@@ -15,6 +15,11 @@ from .weighted import MetricLogging
 class OraGRPOTrainer(MetricLogging, GRPOTrainer):
     episode_window = None
 
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        if self.batch_stats is not None:
+            self.batch_stats.record(inputs)
+        return super().compute_loss(model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch)
+
     def _generate_single_turn(self, *args, **kwargs):
         if self.episode_window is None:
             return super()._generate_single_turn(*args, **kwargs)

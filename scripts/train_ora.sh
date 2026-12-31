@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Single-node launcher for the Ora BF16 policy. Run from the repository root.
+# Single-node or multi-node launcher for the Ora BF16 policy. Run from the repository root.
 set -euo pipefail
 case "${1:-}" in
     --config|--config=*) ;;
@@ -20,4 +20,16 @@ if (( workers < 1 )); then
     exit 1
 fi
 export TOKENIZERS_PARALLELISM=false
-exec torchrun --standalone --nproc-per-node="$workers" -m ora.training "$@"
+nodes=${NNODES:-1}
+if (( nodes == 1 )); then
+    launch=(--standalone)
+else
+    : "${NODE_RANK:?Set the zero-based NODE_RANK on each host}"
+    : "${MASTER_ADDR:?Set the address of node zero}"
+    if (( nodes < 1 || NODE_RANK < 0 || NODE_RANK >= nodes )); then
+        echo "Expected NNODES > 0 and 0 <= NODE_RANK < NNODES" >&2
+        exit 2
+    fi
+    launch=(--nnodes="$nodes" --node-rank="$NODE_RANK" --master-addr="$MASTER_ADDR" --master-port="${MASTER_PORT:-29500}")
+fi
+exec torchrun "${launch[@]}" --nproc-per-node="$workers" -m ora.training "$@"

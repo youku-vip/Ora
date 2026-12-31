@@ -453,14 +453,14 @@ python -m ora.training merge --model outputs/sft-merged --adapter outputs/grpo-d
 
 ## 多张 A100 80GB
 
-从以下四套配置选一套。它们面向单机多卡的 Ora 9B BF16，均开启梯度检查点，每卡每个微步处理 1 条样本或候选。参数是起点，尚未在 A100 上实测显存和吞吐。
+从以下四套配置选一套。它们面向单机和多机多卡的 Ora 9B BF16，均开启梯度检查点和长度分桶。参数是起点，尚未在 A100 上实测显存和吞吐。
 
 | 训练配置 | 多卡策略 | 学习率 | 梯度累积 | 长度上限 | KL 系数 |
 | --- | --- | --- | --- | --- | --- |
-| [SFT 全量](../configs/training/sft_full_a100_80g.json) | FSDP2 | 1e-5 | 8 | 2048 | — |
-| [SFT LoRA](../configs/training/sft_lora_a100_80g.json) | DDP | 1e-4 | 4 | 2048 | — |
-| [GRPO 全量](../configs/training/grpo_full_a100_80g.json) | FSDP2 | 1e-6 | 8 | 1536 | 0 |
-| [GRPO LoRA](../configs/training/grpo_lora_a100_80g.json) | DDP | 5e-6 | 4 | 2048 | 0.04 |
+| [SFT 全量](../configs/training/sft_full_a100_80g.json) | FSDP2 | 1e-5 | 8 | 8192 | — |
+| [SFT LoRA](../configs/training/sft_lora_a100_80g.json) | DDP | 1e-4 | 4 | 8192 | — |
+| [GRPO 全量](../configs/training/grpo_full_a100_80g.json) | FSDP2 | 1e-6 | 8 | 8192 | 0 |
+| [GRPO LoRA](../configs/training/grpo_lora_a100_80g.json) | DDP | 5e-6 | 4 | 8192 | 0.04 |
 
 配置默认从 `/data/Ora-BF16` 加载权重。SFT 读取 `/data/train.jsonl`，GRPO 读取 `/data/grpo.jsonl`。请按需修改 `model`、`data`、`output`，也可以用命令行覆盖。脚本自动使用本机可见 GPU。可用 `CUDA_VISIBLE_DEVICES` 选择卡，或设置 `NPROC_PER_NODE` 指定进程数。
 
@@ -476,11 +476,37 @@ bash scripts/train_ora.sh --config configs/training/grpo_full_a100_80g.json
 bash scripts/train_ora.sh --config configs/training/grpo_lora_a100_80g.json
 ```
 
+### 跨卡训练与长度分桶
+
+单机直接运行上面的命令。双机各 4 卡时，在两台机器上执行下面的命令，将地址换成主节点可达的内网地址，第二台设置 `NODE_RANK=1`。各节点使用相同代码、数据、配置和共享输出目录。LoRA 用 DDP 同步梯度，全量用 FSDP2 分片模型状态。单条序列仍在一张卡上计算，不支持把超长轨迹沿序列维度拆到多卡。
+
+```bash
+NNODES=2 NODE_RANK=0 MASTER_ADDR=10.0.0.10 MASTER_PORT=29500 NPROC_PER_NODE=4 \
+  bash scripts/train_ora.sh --config configs/training/sft_lora_a100_80g.json
+```
+
+四套配置均使用 `batching_strategy="length_bucket"`。各卡分摊预处理，按处理器展开后的 token 数分桶，包括历史、多路图像和重放。各进程共享长度，按相同的 seed 和 epoch 生成全局批次计划，保证微步数一致。原有 `fixed`、`cycle`、`random` 帧采样及 t+5 到 t+9 的目标保持不变。动态 SFT 按轮训练时会提前测量各轮长度，确定学习率调度总步数。启动较慢时可设置正数 `max_steps` 按轮按需规划。
+
+| JSON 字段 | 设置与作用 |
+| --- | --- |
+| `length_bucket_boundaries` | 递增的 token 上界，超过最后一档另分一桶，仍受 `max_length` 限制。 |
+| `shuffle_within_bucket`、`shuffle_buckets` | 分别控制桶内洗牌和生成批次后的全局步序洗牌。小桶尾部可能与相邻桶合并。 |
+| `distributed_length_balancing` | 按长度从大到小分给当前负载较低且未满的卡。GRPO 优先保持候选组完整。 |
+| `dynamic_batch_size` | SFT 预设开启。设为 false 使用固定 `batch_size`，再设 `batching_strategy="standard"` 可恢复框架采样器。 |
+| `max_tokens_per_gpu`、`max_batch_size` | SFT 全量为 8192、4，LoRA 为 16384、8。以全局微步最长序列乘每卡最大条数保守估算含 Padding 的开销。 |
+| `max_images_per_gpu`、`max_visual_tokens_per_gpu` | 可选的 SFT 每卡图像数、视觉 token 数上限，采用相同保守估算。null 表示不额外限制。 |
+
+SFT 尾批不足卡数时会重复部分尾部样本。单条超过预算会报错。GRPO 固定每卡每微步 1 条候选，按全局顺序每 4 条为一组，可跨卡汇总奖励。末批不足时按完整组补齐。8 卡时每次生成至少需要两个不同的决策点。
+
+`log_batch_metrics` 按 `logging_steps` 汇总实际训练张量。关注 `sequence_length_min/max/mean/p95`、`batch_size_per_gpu`、`valid_tokens`、`supervised_tokens`、`padding_tokens`、`image_count`、`visual_tokens` 和 `tokens_per_second`。`token_utilization` 是有效 token 占总容量的比例，`padding_ratio` 是其补数。`rank_token_imbalance` 先按微步计算各卡最大有效 token 数除以平均数再减 1，随后取区间均值，越接近 0 越均衡。
+
+`log_gpu_memory` 在 CUDA 上报告各卡最大值，单位 GiB。`gpu_memory_allocated_gb` 为当前分配，`gpu_memory_reserved_gb` 为当前保留，`gpu_memory_peak_gb` 为累计分配峰值。先用少量步数试跑，利用率偏低时细化长度桶，显存紧张时先降低每卡预算或图像像素上限。
+
 ### 配置覆盖与显存
 
 - `mode` 选 `sft` 或 `grpo`。两者都能用 `"use_lora": true` 开启 LoRA，设为 `false` 训练全部参数。命令行对应 `--use-lora` 和 `--no-lora`。开关只切换训练方式，文件中已有的学习率、累积步数和 KL 系数保持原值。建议直接选用匹配的配置。
 - 优先级为命令行、训练 JSON、内置默认值。JSON 的 `lora_config` 相对该文件所在目录解析，关闭 LoRA 时不加载。其余相对路径以启动目录为准。原来的位置参数命令仍可用。没有设置开关时，`sft` 默认全量，`grpo` 默认 LoRA，旧的 `lora` 等同于 `sft --use-lora`。
-- SFT 每次更新的样本数通常为卡数 × `batch_size` × `accum`。SFT 的 `max_length` 覆盖整条轨迹，GRPO 计算历史、当前观测及 `max_new_tokens` 预算，两者都包含展开后的图像 token。超长会报错，程序不会静默丢弃早期历史。
+- 固定批量 SFT 每次更新的样本数通常为卡数 × `batch_size` × `accum`。SFT 的 `max_length` 覆盖整条轨迹，GRPO 计算历史、当前观测及 `max_new_tokens` 预算，两者都包含展开后的图像 token。超长会报错，程序不会静默丢弃早期历史。
 - 长轨迹需按实测显存配置 `max_length`。可用 `image_max_pixels` 或 `--image-max-pixels` 调整单帧像素上限，最小为 65536，默认沿用处理器配置。短示例的上下文上限不适合直接套用到长任务。FSDP 要求所有 SFT 轨迹或所有 GRPO 训练前缀都含图，或者全部不含图。
 - LoRA 每卡保留一份基座。全量训练建议 4 至 8 卡。全量配置的 `cpu_offload` 为 `null` 时，2 至 3 卡自动卸载到主机，4 卡及以上默认关闭。可用 `--cpu-offload` 手动开启。全量加载阶段每个进程会先在主机上构造约 36 GB 的 FP32 参数，导出、参考模型和卸载还需额外空间。
 - 可调整 `epochs`、`lr`、`lr_scheduler_type`、`warmup_ratio`、`weight_decay`、`max_grad_norm`、`seed` 等参数。正数 `max_steps` 优先于轮数。运行 `python -m ora.training --help` 查看命令行选项。
@@ -519,12 +545,12 @@ JSON 还可设置 rank_pattern、alpha_pattern、exclude_modules 和 modules_to_
 
 ## SFT 分项损失
 
-全量与 LoRA 使用同一套按 token 加权的交叉熵。以下为默认值，可合入 SFT 配置，命令行如 `--action-loss-weight 2` 优先于文件。以下数值是实验起点，全部设为 1 可恢复等权重。
+全量与 LoRA 使用同一套按 token 加权的交叉熵。以下为两套 A100 SFT 预设值，命令行如 `--action-loss-weight 2` 优先于文件。以下数值是实验起点，四项权重全部设为 1 并选择 weighted_tokens 可恢复 token 等权。
 
 ```json
 {
   "loss_type": "weighted_ce",
-  "loss_normalization": "weighted_tokens",
+  "loss_normalization": "per_episode",
   "reasoning_loss_weight": 1.0,
   "answer_loss_weight": 1.0,
   "action_loss_weight": 3.0,
@@ -532,7 +558,13 @@ JSON 还可设置 rank_pattern、alpha_pattern、exclude_modules 和 modules_to_
 }
 ```
 
-每个梯度累积窗口将有效 token 的交叉熵乘以类别权重，求和后除以所有进程的有效权重总和。零权重只关闭该类目标的梯度，分项统计仍保留。混合文本从开头到 `</think>` 归为推理，之后的分隔符、回复和文本结束标记归为回复。仅推理或仅回复时整段归属相应类别，只有回复时包含模型生成的空思考块。预填的空思考块、图像、状态、用户输入、动作与完成回合的结束符、填充及 `loss:false` 均不计入损失。
+`loss_normalization` 决定如何调整每个 token 的类别权重。
+
+- `weighted_tokens` 直接使用类别权重，旧配置省略字段时沿用此方式。
+- `per_episode` 将每条有正权重目标的样本权重和归一到 1，长短轨迹等权。
+- `per_turn` 将每个 token 的权重除以所在助手回合的正权重 token 数。连续的推理和回复属于同一回合，动作等类别仍保留相对权重。
+
+每个梯度累积窗口将有效 token 的交叉熵乘以调整后的权重，求和后除以所有进程的有效权重总和。零权重只关闭该类目标的梯度，分项统计仍保留。混合文本从开头到 `</think>` 归为推理，之后的分隔符、回复和文本结束标记归为回复。仅推理或仅回复时整段归属相应类别，只有回复时包含模型生成的空思考块。预填的空思考块、图像、状态、用户输入、动作与完成回合的结束符、填充及 `loss:false` 均不计入损失。
 
 按 `logging_steps` 输出总 `loss` 和未加权的 `reasoning_loss`、`answer_loss`、`action_loss`、`done_loss`。对应准确率为 `reasoning_accuracy`、`answer_accuracy`、`action_token_accuracy`、`done_accuracy`。SFT 按真实历史预测下一 token，`action_chunk_accuracy` 要求五个码全部正确，`route_accuracy` 检查自主回合首 token 类型。分项按各卡有效计数汇总，当前窗口没有样本的类别不显示。
 

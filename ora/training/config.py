@@ -60,6 +60,18 @@ class TrainingConfig(ReplaySettings):
     batch_size: PositiveInt = 1
     accum: PositiveInt = 4
     max_length: PositiveInt = 2048
+    batching_strategy: Literal["standard", "length_bucket"] = "standard"
+    length_bucket_boundaries: tuple[PositiveInt, ...] = (2048, 4096, 8192, 16384, 32768, 65536)
+    shuffle_buckets: bool = True
+    shuffle_within_bucket: bool = True
+    distributed_length_balancing: bool = True
+    dynamic_batch_size: bool = False
+    max_tokens_per_gpu: PositiveInt = 16384
+    max_batch_size: PositiveInt = 8
+    max_images_per_gpu: PositiveInt | None = None
+    max_visual_tokens_per_gpu: PositiveInt | None = None
+    log_batch_metrics: bool = True
+    log_gpu_memory: bool = True
     image_max_pixels: int | None = Field(default=None, ge=65536)
     max_steps: PositiveInt | None = None
     lr_scheduler_type: Literal["constant", "constant_with_warmup", "linear", "cosine"] = "constant"
@@ -75,7 +87,7 @@ class TrainingConfig(ReplaySettings):
     gradient_checkpointing: bool = True
 
     loss_type: Literal["weighted_ce"] = "weighted_ce"
-    loss_normalization: Literal["weighted_tokens"] = "weighted_tokens"
+    loss_normalization: Literal["weighted_tokens", "per_episode", "per_turn"] = "weighted_tokens"
     reasoning_loss_weight: NonNegativeFloat = 1.0
     answer_loss_weight: NonNegativeFloat = 1.0
     action_loss_weight: NonNegativeFloat = 3.0
@@ -123,6 +135,20 @@ def parse_args(argv=None):
         parser.add_argument(f"--{name}", type=int)
     for name in ("lr", "epochs", "warmup-ratio", "max-grad-norm", "weight-decay"):
         parser.add_argument(f"--{name}", type=float)
+    parser.add_argument("--batching-strategy", choices=["standard", "length_bucket"])
+    parser.add_argument("--length-bucket-boundaries", type=int, nargs="+")
+    parser.add_argument("--loss-normalization", choices=["weighted_tokens", "per_episode", "per_turn"])
+    for key in ("max-tokens-per-gpu", "max-batch-size", "max-images-per-gpu", "max-visual-tokens-per-gpu"):
+        parser.add_argument("--" + key, type=int)
+    for key in (
+        "dynamic-batch-size",
+        "distributed-length-balancing",
+        "shuffle-buckets",
+        "shuffle-within-bucket",
+        "log-batch-metrics",
+        "log-gpu-memory",
+    ):
+        parser.add_argument("--" + key, action=argparse.BooleanOptionalAction)
     parser.add_argument("--trajectory-root")
     parser.add_argument("--lerobot-camera-keys", nargs=3)
     parser.add_argument("--lerobot-action-format", choices=["auto", "absolute-eef", "raw", "codes", "sidecar"])
@@ -179,6 +205,13 @@ def parse_args(argv=None):
         args = TrainingConfig.model_validate_json(json.dumps(values))
     except ValidationError as exc:
         parser.error(str(exc))
+    if (
+        not args.length_bucket_boundaries
+        or tuple(sorted(set(args.length_bucket_boundaries))) != args.length_bucket_boundaries
+    ):
+        parser.error("length_bucket_boundaries must be strictly increasing")
+    if args.mode == "grpo" and args.dynamic_batch_size:
+        parser.error("GRPO requires fixed generation groups. Use length_bucket without dynamic_batch_size")
     if args.mode == "grpo" and any(
         k.endswith("_loss_weight") or k in {"loss_type", "loss_normalization"} for k in values
     ):

@@ -12,6 +12,7 @@ from ora.models.base_adapter import FMVLAAdapter
 from ora.utils.math_utils import rot6d_to_rotmat
 
 from .actions import load_action_codec
+from .batching import PlannedTraining
 
 GROUPS = ("reasoning", "answer", "action", "done")
 PHYSICAL = ("position", "rotation", "gripper", "smoothness")
@@ -49,10 +50,30 @@ class Metrics:
         return {key: total / count for key, (total, count) in zip(self.names, reduced, strict=True) if count}
 
 
-class MetricLogging:
+def effective_weights(groups, weights, mode):
+    """Token coefficients and denominator for one microbatch, before global reduction."""
+    w = weights[groups]
+    if mode == "per_episode":
+        mass = w.sum(1, keepdim=True)
+        w = w / torch.where(mass > 0, mass, torch.ones_like(mass))
+    elif mode == "per_turn":
+        # Every assistant span is separated by masked user/header tokens.
+        valid = groups.ne(0)
+        first = valid & ~F.pad(valid[:, :-1], (1, 0))
+        turn = first.flatten().long().cumsum(0)
+        counts = w.new_zeros(turn.numel() + 1)
+        counts.scatter_add_(0, turn, (w > 0).flatten().to(w.dtype))
+        w = w / counts[turn].view_as(w).clamp_min(1)
+    return w
+
+
+class MetricLogging(PlannedTraining):
+    batch_stats = None
     ora_metrics = None
 
     def log(self, logs, start_time=None):
+        if self.batch_stats is not None:
+            logs = {**logs, **self.batch_stats.flush(self.accelerator)}
         if self.ora_metrics is not None:
             logs = {**logs, **self.ora_metrics.flush(self.accelerator)}
         super().log(logs, start_time)
@@ -61,6 +82,7 @@ class MetricLogging:
 class OraSFTTrainer(MetricLogging, SFTTrainer):
     def __init__(self, *args, ora_config, **kwargs):
         super().__init__(*args, **kwargs)
+        self.normalization = ora_config.loss_normalization
         self.model_accepts_loss_kwargs = True  # normalize once over the full accumulation window
         self.weights = torch.tensor(
             [0.0] + [getattr(ora_config, k + "_loss_weight") for k in GROUPS], device=self.accelerator.device
@@ -69,10 +91,17 @@ class OraSFTTrainer(MetricLogging, SFTTrainer):
 
     def _get_num_items_in_batch(self, batch_samples, device):
         # DDP/FSDP average gradients, hence use the mean weight sum across ranks.
-        total = sum(self.weights[b["loss_groups"][:, 1:].to(device)].sum() for b in batch_samples)
+        total = sum(
+            effective_weights(
+                b["loss_groups"][:, 1:].to(device), self.weights, getattr(self, "normalization", "weighted_tokens")
+            ).sum()
+            for b in batch_samples
+        )
         return self.accelerator.reduce(total, reduction="sum") / self.accelerator.num_processes
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        if getattr(self, "batch_stats", None) is not None:
+            self.batch_stats.record(inputs)
         inputs = dict(inputs)
         inputs.pop("_prediction_loss_only", None)
         groups = inputs.pop("loss_groups")[:, 1:]
@@ -85,7 +114,7 @@ class OraSFTTrainer(MetricLogging, SFTTrainer):
         targets = labels[valid]
         kinds = groups[valid]
         ce = F.cross_entropy(logits.float(), targets, reduction="none")
-        weights = self.weights[kinds]
+        weights = effective_weights(groups, self.weights, getattr(self, "normalization", "weighted_tokens"))[valid]
         denom = weights.sum() if num_items_in_batch is None else torch.as_tensor(num_items_in_batch, device=ce.device)
         loss = (ce * weights).sum() / torch.where(denom > 0, denom, torch.ones_like(denom))
         with torch.no_grad():
