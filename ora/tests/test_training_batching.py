@@ -157,3 +157,58 @@ def test_sp_planning():
             path = f"configs/training/{mode}_{kind}_a100_80g_sp4.json"
             parsed = parse_args(["--config", path])
             assert parsed.sequence_parallel_size == 4 and parsed.max_length == 32768
+
+
+@pytest.mark.parametrize("world", [1, 2, 4, 8])
+def test_multisource_dynamic(world):
+    from ora.training.config import LeRobotSource
+
+    opts = cfg(dynamic_batch_size=True, max_tokens_per_gpu=128, max_batch_size=4)
+    opts.data = tuple(LeRobotSource(root=Path(str(i))) for i in range(3))
+    sources = [0] * 13 + [1] * 4 + [2]
+    sizes = [Size(n) for n in [16, 32, 95] * 6]
+    steps = planned_steps(sizes, opts, world, 2, sources)
+    assert steps == planned_steps(sizes, opts, world, 2, sources)
+    seen = set()
+    counts = [0] * 3
+    for step in steps:
+        local = [0] * 3
+        for batch in step:
+            assert len(batch) * max(sizes[i].tokens for i in batch) <= 128
+            for i in batch:
+                seen.add(i)
+                local[sources[i]] += 1
+                counts[sources[i]] += 1
+        assert max(local) - min(local) <= 1
+        assert max(counts) - min(counts) <= 1
+    assert seen == set(range(len(sizes)))
+
+
+@pytest.mark.parametrize("sp,world", [(1, 8), (4, 2), (4, 1)])
+def test_multisource_grpo(sp, world):
+    from ora.training.config import LeRobotSource
+
+    opts = cfg("grpo", sequence_parallel_size=sp, group_size=4)
+    opts.data = tuple(LeRobotSource(root=Path(str(i))) for i in range(2))
+    sources = [0] * 7 + [1] * 2
+    steps = planned_steps([Size(80)] * 9, opts, world, 0, sources)
+    draws = []
+    for step in steps[:: 4 if sp > 1 else 1]:
+        ids = [i for batch in step for i in batch]
+        for j in range(0, len(ids), 4):
+            assert ids[j : j + 4] == [ids[j]] * 4
+            draws.append(sources[ids[j]])
+    assert len(draws) == 14
+    assert all(set(draws[i : i + 2]) == {0, 1} for i in range(0, len(draws), 2))
+
+
+def test_multisource_ratio():
+    from ora.training.config import LeRobotSource
+
+    opts = cfg(batch_size=3)
+    opts.data = (LeRobotSource(root=Path("a"), weight=2), LeRobotSource(root=Path("b")))
+    sources = [0] * 8 + [1] * 2
+    steps = planned_steps([Size(80)] * 10, opts, 1, 0, sources)
+    assert len(steps) == 4
+    for step in steps:
+        assert sorted(sources[i] for i in step[0]) == [0, 0, 1]

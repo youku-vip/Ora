@@ -21,6 +21,34 @@ export DATA=/data/train.jsonl
 
 SFT 和 GRPO 都能直接把配置项 `data` 或命令行参数 `--data` 指向整个数据集目录、单个任务目录或已有的 JSONL 文件。训练集与验证集按任务拆分，避免相同任务的不同前缀分别进入训练集和验证集。
 
+### 多个 LeRobot v3 数据集均衡训练
+
+在任意 SFT 或 GRPO 训练配置中将 `data` 换成路径数组即可等权混合，如 `"data": ["/data/cups", "/data/blocks"]`。如需指定各来源的比例与采样方式，可使用如下配置片段。
+
+```json
+{
+  "data": [
+    {"root": "/data/cups", "weight": 2, "stride": 5},
+    {"root": "/data/blocks", "weight": 1, "trajectory_root": "/labels/blocks"}
+  ]
+}
+```
+
+每个 `root` 指向独立的 LeRobot v3 原生目录，允许不同数据集使用相同的 episode 编号。每个来源单独读取视频、Parquet、任务表和标注。未指定 `trajectory_root` 时从该数据集根目录下的 episode 文件夹读取标注。多数据集模式请将外置标注目录写在对应来源内。每个来源还可设置 `stride`、`camera_keys`、`action_format` 覆盖全局设置。命令行 `--data` 会将数组整体替换为单一路径。
+
+- 默认 `weight=1`。等权时，每个全局批次各来源的条数最多相差 1。两个来源、8 个位置时各取 4 条，3 个位置时交替分配 2+1 和 1+2。只有一个位置时只能逐批轮换。
+- 权重为正整数。上例按 2 比 1 轮询，批次有 6 个位置时取 4+2。无法整分时，剩余配额带到后续批次。权重控制样本频次，不保证各来源 token 数或损失贡献相同。
+- SFT 按全局微批中的轨迹计数。GRPO 按一次生成的独立提示位置计数，先混合再生成完整候选组。序列并行副本只计一次。8 卡 SP4 每组每次前向处理一条序列，等权双来源时两个组各处理一个来源。GRPO 训练时可能重复使用同一批候选。
+- 先按来源和长度组织样本，再按比例混合。不同来源长度差异很大时优先保证比例。动态 Token 预算仍生效。较小来源会循环采样，直到各来源至少遍历一次并补齐尾批。数据量或权重悬殊时，一个 epoch 可能很长，可用 `max_steps` 控制更新次数。
+- 各数据集按各自原始帧率读取，保持 t+5 到 t+9 动作窗口。建议先检查各数据集的相机顺序、机器人状态、动作单位和坐标系是否一致。
+
+仓库提供[双来源 SFT](../configs/training/sft_lora_a100_80g_multi.json) 和[双来源 GRPO](../configs/training/grpo_lora_a100_80g_multi.json) 配置，混合夹爪与红杯示例。以下命令从仓库根目录运行，按需替换模型路径。
+
+```bash
+NPROC_PER_NODE=8 bash scripts/train_ora.sh --config configs/training/sft_lora_a100_80g_multi.json --model /data/Ora-BF16 --max-steps 2
+NPROC_PER_NODE=8 bash scripts/train_ora.sh --config configs/training/grpo_lora_a100_80g_multi.json --model /data/Ora-BF16 --max-steps 2
+```
+
 ### LeRobot v3.0
 
 将 `data` 指向含 `meta/info.json` 的[原生数据集根目录](https://huggingface.co/docs/lerobot/en/lerobot-dataset-v3)。SFT 和 GRPO 都直接读 Parquet 和共享 MP4，也支持 Parquet 内嵌图像。训练依赖已包含 PyArrow 和 PyAV，无需安装 LeRobot 或生成 JPG、`frames.jsonl`、量化文件。另加的 `trajectory.jsonl` 是 Ora 标注文件。

@@ -510,3 +510,82 @@ def test_grpo_padding_uses_shifted_completion(tmp_path):
             shift = lerobot.sampling_offset("cycle", 42, ep, epoch, 5)
             assert [s["frame_index"] for s in row["steps"]] == [shift, 5 + shift]
     assert lengths == {4}
+
+
+@pytest.mark.parametrize("mode", ["sft", "grpo"])
+def test_two_native_roots(tmp_path, mode):
+    pytest.importorskip("trl")
+    pytest.importorskip("av")
+    from types import SimpleNamespace
+
+    from ora.training.__main__ import SamplingEpoch, _pad_sources, _training_rows
+    from ora.training.data import Prompts
+
+    roots = [shutil.copytree(ROOT, tmp_path / name) for name in ("a", "b")]
+    config = tmp_path / "sources.json"
+    values = dict(
+        mode=mode, model=str(ROOT), output="out", data=[str(roots[0]), dict(root=str(roots[1]), weight=2, stride=5)]
+    )
+    config.write_text(json.dumps(values))
+    args = parse_args(["--config", str(config)])
+    padding = []
+    rows = _training_rows(args, 0, padding)
+    assert [r["dataset_index"] for r in rows] == [0, 0, 1, 1]
+    for row in rows:
+        assert Path(row["_media_root"]) == roots[row["dataset_index"]]
+        assert len(messages(row, tmp_path / "missing", predict=0)[1]) == 3
+    if mode == "grpo":
+        ds = Prompts(rows, SimpleNamespace(slots=5, validate_actions=lambda x: None, root=tmp_path))
+        _pad_sources(ds, padding, args, 0)
+
+        def counts():
+            return [sum(ds.rows[i]["dataset_index"] == src for i, _ in ds.targets) for src in (0, 1)]
+
+        before = counts()
+        callback = SamplingEpoch(args, ds)
+        for epoch in range(1, 5):
+            callback.on_epoch_begin(None, SimpleNamespace(epoch=epoch), None)
+            assert counts() == before
+            assert len(ds[0]["images"]) == 3
+    values["data"] = [str(roots[0])] * 2
+    config.write_text(json.dumps(values))
+    with pytest.raises(SystemExit):
+        parse_args(["--config", str(config)])
+
+
+@pytest.mark.parametrize("mode", ["sft", "grpo"])
+def test_multi_example_plans(mode, monkeypatch):
+    pytest.importorskip("trl")
+    from types import SimpleNamespace
+
+    from ora.training import batching
+    from ora.training.__main__ import _pad_sources, _training_rows
+    from ora.training.data import Prompts
+
+    args = parse_args(["--config", f"configs/training/{mode}_lora_a100_80g_multi.json"])
+    args.sequence_parallel_size = 4
+    padding = []
+    rows = _training_rows(args, 0, padding)
+    assert [r["dataset_index"] for r in rows] == [0, 0, 1]
+    encoder = SimpleNamespace(slots=5, validate_actions=lambda x: None, root=ROOT)
+    ds = rows
+    if mode == "grpo":
+        ds = Prompts(rows, encoder)
+        _pad_sources(ds, padding, args, 0)
+    monkeypatch.setattr(batching, "sizes_for", lambda rows, enc, cfg, acc, targets: [batching.Size(600)] * len(ds))
+    plans = []
+    for rank in range(8):
+        trainer = SimpleNamespace(
+            train_dataset=ds,
+            ora_config=args,
+            epoch_rows=None,
+            accelerator=SimpleNamespace(process_index=rank, num_processes=8),
+            data_collator=SimpleNamespace(encoder=encoder),
+        )
+        plans.append(batching.RankBatches(trainer).plan(0))
+    for step in zip(*plans, strict=True):
+        assert step[:4] == (step[0],) * 4 and step[4:] == (step[4],) * 4
+        pair = [step[0][0], step[4][0]]
+        if mode == "grpo":
+            pair = [ds.targets[i][0] for i in pair]
+        assert {rows[i]["dataset_index"] for i in pair} == {0, 1}

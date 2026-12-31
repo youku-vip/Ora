@@ -136,7 +136,7 @@ def messages(row, root: Path, *, predict=None):
         else:
             reply = {"reasoning_content": step.get("reasoning", ""), "content": step.get("answer", "")}
         turns.append({"role": "assistant", **reply})
-    return turns, load_images(root, images)
+    return turns, load_images(Path(row["_media_root"]) if "_media_root" in row else root, images)
 
 
 def validate_codes(row, encoder):

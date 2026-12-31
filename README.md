@@ -171,6 +171,23 @@ The [runnable synthetic dataset](examples/training/lerobot_v3) contains two epis
 
 Keep all actions in the LeRobot `action` column. Omit both `raw_actions` and `actions` from the annotations. With `--action-input raw`, the loader builds the unnormalized chunks in memory and encodes them with the checkpoint's frozen FSQ codec.
 
+##### Balanced batches from multiple LeRobot v3 roots
+
+Use the [SFT](configs/training/sft_lora_a100_80g_multi.json) or [GRPO](configs/training/grpo_lora_a100_80g_multi.json) example to train on both bundled datasets. From the repository root, replace `model` with your checkpoint path. In any preset, replace the single `data` path with an array. Equal weights are the default. For example, `"data": ["/data/cups", "/data/blocks"]` mixes the two roots equally.
+
+```json
+{
+  "data": [
+    {"root": "/data/cups", "weight": 2, "stride": 5},
+    {"root": "/data/blocks", "weight": 1, "trajectory_root": "/labels/blocks"}
+  ]
+}
+```
+
+Each root owns its episode IDs, media and labels. Override `camera_keys`, `action_format`, `stride` and `trajectory_root` per source as needed. Use distinct roots and positive integer sampling weights. Passing `--data` replaces the array with a single path.
+
+Balance applies to the **global SFT microbatch** (episodes) or **GRPO generation batch** (prompts before candidate expansion). SP peers count once. With equal weights, source counts in each batch differ by at most one. Uneven slots rotate across batches. Weighted round robin carries quotas across steps. Smaller sources repeat until every source is covered and the final rank round is full. A highly imbalanced mix can substantially increase epoch length. The planner uses length buckets within sources and prioritizes source balance when lengths differ. This controls sampling frequency, not loss weights or token counts.
+
 ##### Native control frequency
 
 SFT, GRPO and the optional exporter use the positive recording rate in `meta/info.json`. For `absolute-eef`, each row must correspond to one control tick. At every rate, observation `t` predicts the five original actions at `t+5` through `t+9`, without interpolation or resampling. At 10 Hz, frame 40 predicts frames 45–49 (0.5–0.9 s ahead). At 30 Hz the same offsets span 0.167–0.300 s. Keep video timestamps and action rows synchronized. Do not relabel a 30 Hz recording as 10 Hz.

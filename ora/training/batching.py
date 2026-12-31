@@ -79,7 +79,37 @@ def sizes_for(rows, encoder, cfg, accelerator, targets=None):
     return sizes
 
 
-def planned_steps(sizes, cfg, world, epoch):
+def interleave(order, sources, weights, multiple, rng):
+    """Smooth weighted round robin. Never restart quotas at a batch boundary."""
+    pools = [[] for _ in weights]
+    for i in order:
+        pools[sources[i]].append(i)
+    if any(not pool for pool in pools):
+        raise ValueError("Every LeRobot source must have supervised examples")
+    priority = list(range(len(pools)))
+    if len(set(weights)) == 1:
+        rng.shuffle(priority)
+    total = sum(weights)
+    # Keep epoch sizes stable even when the largest source is drawn first.
+    minimum = max((len(pool) * total + w - 1) // w for pool, w in zip(pools, weights, strict=True))
+    credits = [0] * len(pools)
+    used = [0] * len(pools)
+    remaining = len(order)
+    mixed = []
+    while remaining or len(mixed) < minimum or len(mixed) % multiple:
+        for i, w in enumerate(weights):
+            credits[i] += w
+        src = max(priority, key=credits.__getitem__)
+        credits[src] -= total
+        pool = pools[src]
+        if used[src] < len(pool):
+            remaining -= 1
+        mixed.append(pool[used[src] % len(pool)])
+        used[src] += 1
+    return mixed
+
+
+def planned_steps(sizes, cfg, world, epoch, sources=None):
     """Return steps in global rank order. No worker independently filters samples."""
     rng = Random(f"{cfg.seed}:batches:{epoch}")
     buckets = defaultdict(list)
@@ -88,12 +118,26 @@ def planned_steps(sizes, cfg, world, epoch):
         buckets[key].append(i)
     order = []
     boundaries = set()
-    for key in sorted(buckets):
+    keys = sorted(buckets)
+    if sources is not None and cfg.shuffle_buckets:
+        rng.shuffle(keys)
+    for key in keys:
         bucket = buckets[key]
         if cfg.shuffle_within_bucket:
             rng.shuffle(bucket)
         order.extend(bucket)
         boundaries.add(len(order))
+    if sources is not None:
+        # Shuffle bucket order before mixing so small steps still rotate sources.
+        # A complete generation group counts as one draw, as does an SP replica set.
+        width = world
+        if cfg.mode == "grpo":
+            if cfg.sequence_parallel_size == 1:
+                width = world * cfg.batch_size // gcd(world * cfg.batch_size, cfg.group_size)
+        elif not cfg.dynamic_batch_size:
+            width *= cfg.batch_size
+        order = interleave(order, sources, [src.weight for src in cfg.data], width, rng)
+        boundaries.clear()
     steps = []
     if cfg.mode == "grpo":
         repeat = cfg.group_size // gcd(world * cfg.batch_size, cfg.group_size)
@@ -137,11 +181,15 @@ def planned_steps(sizes, cfg, world, epoch):
                     or (cfg.max_images_per_gpu and new.images * count > cfg.max_images_per_gpu)
                     or (cfg.max_visual_tokens_per_gpu and new.visual * count > cfg.max_visual_tokens_per_gpu)
                 ):
-                    if end == start:
-                        raise ValueError(f"Sample {order[start]} {s} exceeds a per-GPU budget")
+                    if end == start or (sources is not None and end - start < world):
+                        raise ValueError(f"Sample {order[end]} {s} exceeds a per-GPU budget")
                     break
                 largest = new
                 end += 1
+            if sources is not None and dynamic:
+                # Consume whole rank rounds. A partial tail repeated per rank
+                # would overweight its last source and undo the quota schedule.
+                end -= (end - start) % world
             # When possible leave a full global step instead of repeating tail rows.
             if dynamic and 0 < len(order) - end < world and len(order) - start >= 2 * world:
                 end = len(order) - world
@@ -155,7 +203,7 @@ def planned_steps(sizes, cfg, world, epoch):
                 local_batches = [block[r::world] for r in range(world)]
             steps.append(local_batches)
             start = end
-    if cfg.shuffle_buckets:
+    if cfg.shuffle_buckets and sources is None:
         rng.shuffle(steps)
     return [step for step in steps for _ in range(repeat * cfg.num_iterations if cfg.mode == "grpo" else 1)]
 
@@ -180,6 +228,7 @@ class RankBatches:
         self.cfg = trainer.ora_config
         self.plans = {}
         self.static_sizes = None
+        self.sources = None
         self.epoch = 0
         self.dataset = trainer.train_dataset
 
@@ -193,13 +242,17 @@ class RankBatches:
                 encoder = dataset.encoder if grpo else tr.data_collator.encoder
                 if rows is None:
                     rows = dataset.rows if grpo else dataset
-                sizes = sizes_for(rows, encoder, self.cfg, acc, dataset.targets if grpo and dataset.episodes else None)
+                targets = dataset.targets if grpo and dataset.episodes else None
+                if isinstance(self.cfg.data, tuple):
+                    indices = (i for i, _ in targets) if targets is not None else range(len(rows))
+                    self.sources = [rows[i]["dataset_index"] for i in indices]
+                sizes = sizes_for(rows, encoder, self.cfg, acc, targets)
                 if tr.epoch_rows is None:
                     self.static_sizes = sizes
             else:
                 sizes = self.static_sizes
             sp = self.cfg.sequence_parallel_size
-            steps = planned_steps(sizes, self.cfg, acc.num_processes // sp, epoch)
+            steps = planned_steps(sizes, self.cfg, acc.num_processes // sp, epoch, self.sources)
             self.plans[epoch] = [step[acc.process_index // sp] for step in steps]
         return self.plans[epoch]
 
@@ -226,7 +279,10 @@ class PlannedTraining:
     def get_train_dataloader(self):
         cfg = self.ora_config
         if cfg is None or (
-            cfg.batching_strategy == "standard" and not cfg.dynamic_batch_size and cfg.sequence_parallel_size == 1
+            not isinstance(cfg.data, tuple)
+            and cfg.batching_strategy == "standard"
+            and not cfg.dynamic_batch_size
+            and cfg.sequence_parallel_size == 1
         ):
             return super().get_train_dataloader()
         return PlannedLoader(

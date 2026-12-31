@@ -29,13 +29,24 @@ class ReplaySettings(BaseModel):
         return self.replay_autonomous_text if source in ("autonomous", "task_prompt") else self.replay_user_reply
 
 
+class LeRobotSource(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    root: Path
+    weight: PositiveInt = 1
+    trajectory_root: Path | None = None
+    camera_keys: tuple[str, str, str] | None = None
+    stride: PositiveInt | None = None
+    action_format: Literal["auto", "absolute-eef", "raw", "codes", "sidecar"] | None = None
+
+
 class TrainingConfig(ReplaySettings):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, strict=True)
 
     mode: Literal["sft", "grpo", "lora", "merge"]
     model: Path
     output: Path
-    data: Path | None = None
+    data: Path | tuple[LeRobotSource, ...] | None = None
     adapter: Path | None = None
     trajectory_root: Path | None = None
     lerobot_camera_keys: tuple[str, str, str] | None = None
@@ -203,6 +214,8 @@ def parse_args(argv=None):
             parser.error("Mode does not match --config")
         values["mode"] = mode
     values.update(overrides)
+    if isinstance(values.get("data"), list):
+        values["data"] = [{"root": x} if isinstance(x, str) else x for x in values["data"]]
     try:
         args = TrainingConfig.model_validate_json(json.dumps(values))
     except ValidationError as exc:
@@ -228,6 +241,11 @@ def parse_args(argv=None):
         and not any(getattr(args, k) for k in TrainingConfig.model_fields if k.endswith("_reward_weight"))
     ):
         parser.error("At least one GRPO reward weight must be positive")
+    if isinstance(args.data, tuple):
+        if not args.data or len({src.root.resolve() for src in args.data}) != len(args.data):
+            parser.error("Provide a nonempty list of distinct LeRobot roots")
+        if args.trajectory_root is not None:
+            parser.error("Set trajectory_root on each LeRobot source instead of globally")
     if args.mode == "merge":
         if not args.adapter or args.data or args.use_lora:
             parser.error("merge requires --adapter, --model and --output only")

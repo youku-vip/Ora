@@ -95,7 +95,7 @@ def make_trainer(a: TrainingConfig, world: int):
     trainer.ora_config = a
     encoder = trainer.train_dataset.encoder if a.mode == "grpo" else trainer.data_collator.encoder
     trainer.batch_stats = BatchStats(a, encoder)
-    if (a.data / "meta/info.json").is_file() and a.lerobot_sampling_strategy != "fixed":
+    if (isinstance(a.data, tuple) or (a.data / "meta/info.json").is_file()) and a.lerobot_sampling_strategy != "fixed":
         trainer.epoch_rows = lambda epoch: _training_rows(a, epoch, [])
     if a.backbone_only:
         restrict_to_backbone(trainer.model)
@@ -103,6 +103,27 @@ def make_trainer(a: TrainingConfig, world: int):
 
 
 def _training_rows(a, epoch, padding):
+    if isinstance(a.data, tuple):
+        rows = []
+        for index, src in enumerate(a.data):
+            if not (src.root / "meta/info.json").is_file():
+                raise ValueError(f"Expected a native LeRobot dataset at {src.root}")
+            local = a.model_copy(
+                update=dict(
+                    data=src.root,
+                    trajectory_root=src.trajectory_root,
+                    lerobot_camera_keys=src.camera_keys or a.lerobot_camera_keys,
+                    lerobot_stride=src.stride or a.lerobot_stride,
+                    lerobot_action_format=src.action_format or a.lerobot_action_format,
+                )
+            )
+            extra = []
+            subset = _training_rows(local, epoch, extra)
+            padding.append(sum(extra))
+            for row in subset:
+                row.update(dataset_index=index, _media_root=str(src.root.resolve()))
+            rows.extend(subset)
+        return rows
     return read_rows(
         a.data,
         a.model,
@@ -121,9 +142,21 @@ def _training_rows(a, epoch, padding):
     )
 
 
-def _pad_prompts(dataset, count, seed, epoch):
+def _pad_sources(dataset, padding, cfg, epoch):
+    if not isinstance(cfg.data, tuple):
+        return _pad_prompts(dataset, sum(padding), cfg.lerobot_sampling_seed, epoch)
+    pools = [[] for _ in cfg.data]
+    for target in dataset.targets:
+        pools[dataset.rows[target[0]]["dataset_index"]].append(target)
+    for i, (pool, count) in enumerate(zip(pools, padding, strict=True)):
+        if not pool:
+            raise ValueError(f"No GRPO decisions in {cfg.data[i].root}")
+        _pad_prompts(dataset, count, cfg.lerobot_sampling_seed + i, epoch, pool)
+
+
+def _pad_prompts(dataset, count, seed, epoch, pool=None):
     if count:
-        original = dataset.targets.copy()
+        original = dataset.targets.copy() if pool is None else pool
         rng = Random(f"{seed}:{epoch}:padding")
         while count:
             extra = rng.sample(original, min(count, len(original)))
@@ -147,7 +180,7 @@ class SamplingEpoch(TrainerCallback):
         rows = _training_rows(self.config, epoch, padding)
         if self.config.mode == "grpo":
             updated = Prompts(rows, self.dataset.encoder)
-            _pad_prompts(updated, sum(padding), self.config.lerobot_sampling_seed, epoch)
+            _pad_sources(updated, padding, self.config, epoch)
             if len(updated) != len(self.dataset):
                 raise ValueError("GRPO prompt count changed across epochs")
             self.dataset.rows, self.dataset.targets = updated.rows, updated.targets
@@ -168,7 +201,8 @@ def _build_trainer(a: TrainingConfig, world: int):
         processor.image_processor.size.longest_edge = a.image_max_pixels
     processor.chat_template = TEMPLATE
     processor.tokenizer.chat_template = TEMPLATE
-    encoder = Encoder(processor, a.model, a.data if a.data.is_dir() else a.data.parent)
+    root = a.data[0].root if isinstance(a.data, tuple) else a.data
+    encoder = Encoder(processor, a.model, root if root.is_dir() else root.parent)
     peft = None if full else lora_config(a)
     if a.mode == "grpo":
         dataset = Prompts(rows, encoder)
@@ -187,7 +221,7 @@ def _build_trainer(a: TrainingConfig, world: int):
             steps = a.group_size
         if len(dataset) < global_batch * steps // a.group_size:
             raise ValueError("Provide at least one global generation batch of distinct prompts")
-        _pad_prompts(dataset, sum(padding), a.lerobot_sampling_seed, 0)
+        _pad_sources(dataset, padding, a, 0)
         config = GRPOConfig(
             **common,
             num_generations=a.group_size,
@@ -215,7 +249,7 @@ def _build_trainer(a: TrainingConfig, world: int):
     dtype = torch.float32 if full or not common["bf16"] else torch.bfloat16
     model = load_policy(a.model, dtype)
     kwargs = dict(model=model, args=config, processing_class=processor, peft_config=peft)
-    if (a.data / "meta/info.json").is_file() and a.lerobot_sampling_strategy != "fixed":
+    if (isinstance(a.data, tuple) or (a.data / "meta/info.json").is_file()) and a.lerobot_sampling_strategy != "fixed":
         kwargs["callbacks"] = [SamplingEpoch(a, dataset if a.mode == "grpo" else rows)]
     if a.mode == "grpo":
         trainer = OraGRPOTrainer(**kwargs, train_dataset=dataset, reward_funcs=reward_adapter(encoder, dataset, reward))
