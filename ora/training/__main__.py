@@ -83,7 +83,15 @@ def restrict_to_backbone(model):
 
 
 def make_trainer(a: TrainingConfig, world: int):
+    if world % a.sequence_parallel_size:
+        raise ValueError("sequence_parallel_size must divide WORLD_SIZE")
+    if a.sequence_parallel_size > 1 and a.batch_size != 1:
+        raise ValueError("Sequence parallelism requires batch_size=1")
     trainer = _build_trainer(a, world)
+    if a.sequence_parallel_size > 1:
+        from .sequence import setup
+
+        setup(trainer, a.sequence_parallel_size)
     trainer.ora_config = a
     encoder = trainer.train_dataset.encoder if a.mode == "grpo" else trainer.data_collator.encoder
     trainer.batch_stats = BatchStats(a, encoder)
@@ -174,6 +182,9 @@ def _build_trainer(a: TrainingConfig, world: int):
         # Smallest number of local samples making a complete global group.
         global_batch = a.batch_size * world
         steps = a.group_size // gcd(a.group_size, global_batch)
+        if a.sequence_parallel_size > 1:
+            global_batch = world // a.sequence_parallel_size
+            steps = a.group_size
         if len(dataset) < global_batch * steps // a.group_size:
             raise ValueError("Provide at least one global generation batch of distinct prompts")
         _pad_prompts(dataset, sum(padding), a.lerobot_sampling_seed, 0)

@@ -97,6 +97,8 @@ def planned_steps(sizes, cfg, world, epoch):
     steps = []
     if cfg.mode == "grpo":
         repeat = cfg.group_size // gcd(world * cfg.batch_size, cfg.group_size)
+        if cfg.sequence_parallel_size > 1:
+            repeat = cfg.group_size
         local = cfg.batch_size * repeat
         width = world * local // cfg.group_size
         if len(order) < width:
@@ -116,6 +118,8 @@ def planned_steps(sizes, cfg, world, epoch):
         repeat = 1
         dynamic = cfg.dynamic_batch_size
         cap = cfg.max_batch_size if dynamic else cfg.batch_size
+        if cfg.sequence_parallel_size > 1:
+            cap = 1
         start = 0
         while start < len(order):
             end = start
@@ -129,7 +133,7 @@ def planned_steps(sizes, cfg, world, epoch):
                 new = Size(*map(max, zip(largest, s, strict=True)))
                 count = (end - start) // world + 1
                 if dynamic and (
-                    new.tokens * count > cfg.max_tokens_per_gpu
+                    ceil(new.tokens / cfg.sequence_parallel_size) * count > cfg.max_tokens_per_gpu
                     or (cfg.max_images_per_gpu and new.images * count > cfg.max_images_per_gpu)
                     or (cfg.max_visual_tokens_per_gpu and new.visual * count > cfg.max_visual_tokens_per_gpu)
                 ):
@@ -194,8 +198,9 @@ class RankBatches:
                     self.static_sizes = sizes
             else:
                 sizes = self.static_sizes
-            steps = planned_steps(sizes, self.cfg, acc.num_processes, epoch)
-            self.plans[epoch] = [step[acc.process_index] for step in steps]
+            sp = self.cfg.sequence_parallel_size
+            steps = planned_steps(sizes, self.cfg, acc.num_processes // sp, epoch)
+            self.plans[epoch] = [step[acc.process_index // sp] for step in steps]
         return self.plans[epoch]
 
     def set_epoch(self, epoch):
@@ -220,7 +225,9 @@ class PlannedTraining:
 
     def get_train_dataloader(self):
         cfg = self.ora_config
-        if cfg is None or (cfg.batching_strategy == "standard" and not cfg.dynamic_batch_size):
+        if cfg is None or (
+            cfg.batching_strategy == "standard" and not cfg.dynamic_batch_size and cfg.sequence_parallel_size == 1
+        ):
             return super().get_train_dataloader()
         return PlannedLoader(
             self.train_dataset,
@@ -306,7 +313,9 @@ class BatchStats:
             lengths = acc.gather(acc.pad_across_processes(lengths, dim=0, pad_index=0))
             lengths = lengths[lengths > 0].float()
             totals = acc.gather(torch.stack(self.totals).unsqueeze(0)).float()
-            valid, total, supervised, visual, images = totals.sum((0, 1)).tolist()
+            sp = self.cfg.sequence_parallel_size
+            valid, total, supervised, visual, images = (totals.sum((0, 1)) / sp).tolist()
+            result["sequence_parallel_size"] = sp
             loads = totals[:, :, 0]
             result.update(
                 sequence_length_min=lengths.min().item(),

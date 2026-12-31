@@ -28,6 +28,7 @@
   "bf16": true,
   "gradient_checkpointing": true,
   "cpu_offload": null,
+  "sequence_parallel_size": 1,
   "batching_strategy": "length_bucket",
   "length_bucket_boundaries": [1024, 2048, 4096, 8192, 16384, 32768, 65536],
   "shuffle_buckets": true,

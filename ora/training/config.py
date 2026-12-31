@@ -60,6 +60,7 @@ class TrainingConfig(ReplaySettings):
     batch_size: PositiveInt = 1
     accum: PositiveInt = 4
     max_length: PositiveInt = 2048
+    sequence_parallel_size: PositiveInt = 1
     batching_strategy: Literal["standard", "length_bucket"] = "standard"
     length_bucket_boundaries: tuple[PositiveInt, ...] = (2048, 4096, 8192, 16384, 32768, 65536)
     shuffle_buckets: bool = True
@@ -135,6 +136,7 @@ def parse_args(argv=None):
         parser.add_argument(f"--{name}", type=int)
     for name in ("lr", "epochs", "warmup-ratio", "max-grad-norm", "weight-decay"):
         parser.add_argument(f"--{name}", type=float)
+    parser.add_argument("--sequence-parallel-size", type=int)
     parser.add_argument("--batching-strategy", choices=["standard", "length_bucket"])
     parser.add_argument("--length-bucket-boundaries", type=int, nargs="+")
     parser.add_argument("--loss-normalization", choices=["weighted_tokens", "per_episode", "per_turn"])

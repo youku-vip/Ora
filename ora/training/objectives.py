@@ -20,7 +20,20 @@ class OraGRPOTrainer(MetricLogging, GRPOTrainer):
             self.batch_stats.record(inputs)
         return super().compute_loss(model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch)
 
+    def _prepare_inputs(self, inputs):
+        if not hasattr(self, "sp_group"):
+            return super()._prepare_inputs(inputs)
+        # TRL shuffles the generation buffer with CPU randperm. All peers
+        # must score the same candidate, even after rank-specific seeding.
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(self.args.seed + self._step)
+            return super()._prepare_inputs(inputs)
+
     def _generate_single_turn(self, *args, **kwargs):
+        if hasattr(self, "sp_group"):
+            from .sequence import rollout
+
+            return rollout(self, *args, **kwargs)
         if self.episode_window is None:
             return super()._generate_single_turn(*args, **kwargs)
         self.episode_window.step = 0

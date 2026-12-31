@@ -139,3 +139,21 @@ def test_config():
         parse_args(["grpo", *base, "--dynamic-batch-size"])
     with pytest.raises(SystemExit):
         parse_args(["sft", *base, "--length-bucket-boundaries", "128", "64"])
+
+
+def test_sp_planning():
+    options = cfg(sequence_parallel_size=4, dynamic_batch_size=True, max_tokens_per_gpu=64)
+    sizes = [Size(255), Size(256)]
+    assert len(planned_steps(sizes, options, 1, 0)) == 2
+    with pytest.raises(ValueError, match="budget"):
+        planned_steps([Size(257)], options, 1, 0)
+    options = cfg("grpo", sequence_parallel_size=4, group_size=4)
+    steps = planned_steps(sizes, options, 2, 0)
+    assert len(steps) == 4
+    for step in steps:
+        assert sorted(step) == [[0] * 4, [1] * 4]
+    for mode in ["sft", "grpo"]:
+        for kind in ["lora", "full"]:
+            path = f"configs/training/{mode}_{kind}_a100_80g_sp4.json"
+            parsed = parse_args(["--config", path])
+            assert parsed.sequence_parallel_size == 4 and parsed.max_length == 32768

@@ -478,7 +478,7 @@ bash scripts/train_ora.sh --config configs/training/grpo_lora_a100_80g.json
 
 ### 跨卡训练与长度分桶
 
-单机直接运行上面的命令。双机各 4 卡时，在两台机器上执行下面的命令，将地址换成主节点可达的内网地址，第二台设置 `NODE_RANK=1`。各节点使用相同代码、数据、配置和共享输出目录。LoRA 用 DDP 同步梯度，全量用 FSDP2 分片模型状态。单条序列仍在一张卡上计算，不支持把超长轨迹沿序列维度拆到多卡。
+单机直接运行上面的命令。双机各 4 卡时，在两台机器上执行下面的命令，将地址换成主节点可达的内网地址，第二台设置 `NODE_RANK=1`。各节点使用相同代码、数据、配置和共享输出目录。LoRA 用 DDP 同步梯度，全量用 FSDP2 分片模型状态。普通配置默认 `sequence_parallel_size=1`。单条轨迹超过一张卡的解码器显存预算时，可改用下方 SP4 配置。
 
 ```bash
 NNODES=2 NODE_RANK=0 MASTER_ADDR=10.0.0.10 MASTER_PORT=29500 NPROC_PER_NODE=4 \
@@ -501,6 +501,26 @@ SFT 尾批不足卡数时会重复部分尾部样本。单条超过预算会报�
 `log_batch_metrics` 按 `logging_steps` 汇总实际训练张量。关注 `sequence_length_min/max/mean/p95`、`batch_size_per_gpu`、`valid_tokens`、`supervised_tokens`、`padding_tokens`、`image_count`、`visual_tokens` 和 `tokens_per_second`。`token_utilization` 是有效 token 占总容量的比例，`padding_ratio` 是其补数。`rank_token_imbalance` 先按微步计算各卡最大有效 token 数除以平均数再减 1，随后取区间均值，越接近 0 越均衡。
 
 `log_gpu_memory` 在 CUDA 上报告各卡最大值，单位 GiB。`gpu_memory_allocated_gb` 为当前分配，`gpu_memory_reserved_gb` 为当前保留，`gpu_memory_peak_gb` 为累计分配峰值。先用少量步数试跑，利用率偏低时细化长度桶，显存紧张时先降低每卡预算或图像像素上限。
+
+### 单条长轨迹跨卡训练
+
+下面的预设每 4 卡共同计算一条序列，整条序列上限为 32768 token。该上限是试跑起点，尚未在 A100 上验证峰值显存。
+
+| 训练 | 全量 FSDP2 | LoRA DDP |
+| --- | --- | --- |
+| SFT | [全量 SP4](../configs/training/sft_full_a100_80g_sp4.json) | [LoRA SP4](../configs/training/sft_lora_a100_80g_sp4.json) |
+| GRPO | [全量 SP4](../configs/training/grpo_full_a100_80g_sp4.json) | [LoRA SP4](../configs/training/grpo_lora_a100_80g_sp4.json) |
+
+```bash
+NPROC_PER_NODE=4 bash scripts/train_ora.sh --config configs/training/sft_lora_a100_80g_sp4.json --max-steps 2
+NPROC_PER_NODE=4 bash scripts/train_ora.sh --config configs/training/grpo_lora_a100_80g_sp4.json --max-steps 2
+```
+
+- JSON 的 `sequence_parallel_size` 或命令行 `--sequence-parallel-size` 控制每组卡数，必须整除总进程数、全注意力查询头数和线性注意力键头数。连续编号的卡组成一组，优先选 NVLink 互联的卡。8 卡设为 4 时有两个数据并行组，各处理一条不同的轨迹。
+- 设置 `batch_size=1`。开启 SP 后每组每次前向只处理一条序列。动态 SFT 的 `max_tokens_per_gpu` 限制分片长度，例如 30001 个 token 分给四卡时每卡 7501 个位置。末尾补齐位置不参与损失。图像数、视觉 token 限制及 `max_length` 仍按整条计算。
+- 模型先计算全局多模态位置，再切分解码器输入。每层通过 All-to-All 将序列分片换成注意力头分片，完整执行因果注意力或卷积与 DeltaNet 递推，再换回本卡的序列分片。历史、重放、帧偏移和动作目标均保留。
+- GRPO 每组处理一个提示，依次采样 `group_size` 个候选，组内广播采样结果、同步候选顺序。生成关闭 KV 缓存并逐 token 重算前缀，长回复会明显变慢。策略与参考模型评分也切分序列。Ora 的 token 统计已去除同组副本，TRL 内置计数可能包含副本。
+- 视觉编码、初始嵌入、最后汇总的隐藏状态和选定位置的词表输出仍占用每张卡显存。显存不会严格按卡数等比例下降。先用最长样本试跑并查看 `gpu_memory_peak_gb`。视觉侧显存不足时可降低 `image_max_pixels`。
 
 ### 配置覆盖与显存
 

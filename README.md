@@ -120,7 +120,7 @@ The launcher uses all visible GPUs by default. Set `CUDA_VISIBLE_DEVICES=0,1,2,3
 
 #### Distributed batches on A100 80 GB
 
-All four [training presets](configs/training) enable `batching_strategy: "length_bucket"` and `distributed_length_balancing`. Multi-GPU LoRA uses DDP and full training uses FSDP2. To use two four-GPU hosts, run this on both with the same data, shared output directory and reachable address of node 0. Set `NODE_RANK=1` on the second host.
+All four standard [training presets](configs/training) enable `batching_strategy: "length_bucket"` and `distributed_length_balancing`. Multi-GPU LoRA uses DDP and full training uses FSDP2. To use two four-GPU hosts, run this on both with the same data, shared output directory and reachable address of node 0. Set `NODE_RANK=1` on the second host.
 
 ```bash
 NNODES=2 NODE_RANK=0 MASTER_ADDR=10.0.0.10 MASTER_PORT=29500 NPROC_PER_NODE=4 \
@@ -133,12 +133,31 @@ NNODES=2 NODE_RANK=0 MASTER_ADDR=10.0.0.10 MASTER_PORT=29500 NPROC_PER_NODE=4 \
 | SFT LoRA | Up to 8 episodes and 16,384 padded tokens | 8,192 |
 | GRPO full / LoRA | 1 candidate per training microstep, 4 per global group | 8,192 including generation budget |
 
-These are starting budgets. A single sequence must fit on one rank. Oversized samples raise an error. To tune the presets, start with a short run and inspect the logs.
+These are starting budgets. With the default `sequence_parallel_size=1`, a sequence must fit on one rank. Oversized samples raise an error. To tune the presets, start with a short run and inspect the logs.
 
 - The processor measures tokens including images and replay. Workers share lengths and build the same plan for each sampling epoch. `length_bucket_boundaries` sets increasing upper bounds. `shuffle_within_bucket` permutes samples and `shuffle_buckets` shuffles planned steps. Small tails can cross bucket boundaries. If there are too few samples to keep all ranks active, SFT repeats tail samples.
 - SFT uses `dynamic_batch_size`, `max_tokens_per_gpu` and `max_batch_size`. Optional `max_images_per_gpu` and `max_visual_tokens_per_gpu` cap vision cost. Planning conservatively multiplies each maximum by the largest rank batch size. Epoch-based dynamic training measures future offsets up front for the LR schedule. A positive `max_steps` allows lazy planning. Use `dynamic_batch_size: false` for fixed `batch_size` and also set `batching_strategy: "standard"` to restore the framework sampler.
 - GRPO keeps candidates for a prompt contiguous in global rank order. Groups may span GPUs. The last generation batch repeats whole prompt groups if needed. Dynamic SFT budgets do not apply.
 - Every `logging_steps`, `log_batch_metrics` reports sequence lengths, tokens, images, throughput, `padding_ratio`, `token_utilization` (valid / padded capacity) and `rank_token_imbalance` (mean of per-step maximum / mean valid tokens across ranks minus one). `log_gpu_memory` reports the largest allocated, reserved and peak allocated GPU memory across ranks in GiB. See the [Chinese tuning guide](docs/training.md).
+
+#### Sequence parallelism for long trajectories
+
+For a trajectory that exceeds one GPU's decoder activation budget, use a sequence-parallel (SP) preset. The following are **starting configurations**, pending A100 memory and NCCL validation.
+
+| Four GPUs per sequence | Full fine-tuning | LoRA |
+| --- | --- | --- |
+| SFT | [FSDP2](configs/training/sft_full_a100_80g_sp4.json) | [DDP](configs/training/sft_lora_a100_80g_sp4.json) |
+| GRPO | [FSDP2](configs/training/grpo_full_a100_80g_sp4.json) | [DDP](configs/training/grpo_lora_a100_80g_sp4.json) |
+
+```bash
+NPROC_PER_NODE=4 bash scripts/train_ora.sh --config configs/training/sft_lora_a100_80g_sp4.json --max-steps 2
+NPROC_PER_NODE=4 bash scripts/train_ora.sh --config configs/training/grpo_lora_a100_80g_sp4.json --max-steps 2
+```
+
+- Set `sequence_parallel_size` in JSON or pass `--sequence-parallel-size`. It must divide world size, query heads and linear key heads. On eight GPUs, SP4 runs two independent sequences at once. Choose contiguous GPUs connected by fast links.
+- Use `batch_size=1`. SP processes one sequence per group per forward. SFT checks the per-GPU token budget against the rounded-up shard length. `max_length` still limits the whole sequence (32,768 in SP4). Image limits apply before splitting. Ora's frame offsets and action horizon are unchanged.
+- The Qwen3.5 decoder shards positions and hidden states, exchanges sequence blocks for heads via all-to-all, then restores local blocks. Full attention, causal convolution and DeltaNet recurrence retain the entire history. Vision encoding, input embeddings, final gathered states and selected logits still cost memory on each GPU.
+- GRPO assigns one complete prompt group to each SP group. A group generates candidates serially with synchronized sampling, recomputing the prefix without KV caching. This trades speed for reduced decoder memory. Policy and reference scoring use the same sharding. Peers share the candidate order. Ora token counts remove SP duplicates, while TRL's own counters can include replicas.
 
 ### 2. Prepare SFT and GRPO data
 
